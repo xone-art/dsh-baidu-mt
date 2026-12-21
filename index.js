@@ -277,78 +277,108 @@ export function apply(ctx, config = {}) {
   }
 
   // ---------- settings routes on the DSH web server (same-origin) ------------
-  const ws = ctx.get('webServer');
-  if (ws) {
-    ctx.effect(() => {
-      const json = (res, status, body) => {
-        res.statusCode = status;
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Cache-Control', 'no-store');
-        res.end(JSON.stringify(body));
-      };
-      // The Desktop webview may omit Sec-Fetch-Site, so same-origin cannot be
-      // required outright. Cross-site abuse stays blocked: the custom trigger
-      // header forces a CORS preflight this route never grants, and any Origin
-      // present must match the request host.
-      const admitted = (req, res, action) => {
-        if (req.headers.origin) {
-          try {
-            if (new URL(req.headers.origin).host !== req.headers.host) { json(res, 403, { ok: false, error: 'origin-mismatch' }); return false; }
-          } catch { json(res, 403, { ok: false, error: 'bad-origin' }); return false; }
-        }
-        if (req.headers[TRIGGER_HEADER] !== action) { json(res, 403, { ok: false, error: 'missing-trigger-header' }); return false; }
-        return true;
-      };
-      const readBody = (req, limit = 65536) => new Promise((resolve, reject) => {
-        let size = 0;
-        const chunks = [];
-        req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body-too-large')); req.destroy(); return; } chunks.push(c); });
-        req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch (e) { reject(e); } });
-        req.on('error', reject);
-      });
-      const disposers = [];
-      disposers.push(ws.register({
-        kind: 'exact', path: '/__local/dsh-baidu-mt/status', auth: 'anonymous',
-        handler: async (req, res) => {
-          if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
-          if (!admitted(req, res, 'status')) return;
-          const p = await resolvePolicy();
-          json(res, 200, { ok: true, ...maskedView(p), grantsRecent: auditTail(5) });
-        },
-      }));
-      disposers.push(ws.register({
-        kind: 'exact', path: '/__local/dsh-baidu-mt/credential', auth: 'anonymous',
-        handler: async (req, res) => {
-          if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
-          if (!admitted(req, res, 'credential')) return;
-          let body;
-          try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: String((e && e.message) || e) }); return; }
-          const appid = typeof body.appid === 'string' && body.appid.trim() ? body.appid.trim() : null;
-          const secret = typeof body.secret === 'string' && body.secret.trim() ? body.secret.trim() : null;
-          if (!appid && !secret) { json(res, 400, { ok: false, error: 'nothing-to-save' }); return; }
-          const r = await saveCredentialFields({ appid, secret });
-          if (!r.ok) { json(res, 400, { ok: false, error: r.message }); return; }
-          json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
-        },
-      }));
-      disposers.push(ws.register({
-        kind: 'exact', path: '/__local/dsh-baidu-mt/mode', auth: 'anonymous',
-        handler: async (req, res) => {
-          if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
-          if (!admitted(req, res, 'mode')) return;
-          let body;
-          try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: String((e && e.message) || e) }); return; }
-          const r = await saveMode(typeof body.mode === 'string' ? body.mode.trim() : '');
-          if (!r.ok) { json(res, 400, { ok: false, error: r.message }); return; }
-          json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
-        },
-      }));
-      console.log('[dsh-baidu-mt] settings routes on /__local/dsh-baidu-mt/*');
-      return () => { for (const d of disposers) { try { d(); } catch { /* already gone */ } } };
+  // webServer may not be mounted yet when this plugin activates on a cold
+  // start — a one-shot ctx.get('webServer') then skipped registration forever
+  // (observed live as 404/405 from the static fallback). Attach as soon as the
+  // service appears, polling briefly; the agent tools keep working either way.
+  ctx.effect(() => {
+    const json = (res, status, body) => {
+      res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(JSON.stringify(body));
+    };
+    // The Desktop webview may omit Sec-Fetch-Site, so same-origin cannot be
+    // required outright. Cross-site abuse stays blocked: the custom trigger
+    // header forces a CORS preflight this route never grants, and any Origin
+    // present must match the request host.
+    const admitted = (req, res, action) => {
+      if (req.headers.origin) {
+        try {
+          if (new URL(req.headers.origin).host !== req.headers.host) { json(res, 403, { ok: false, error: 'origin-mismatch' }); return false; }
+        } catch { json(res, 403, { ok: false, error: 'bad-origin' }); return false; }
+      }
+      if (req.headers[TRIGGER_HEADER] !== action) { json(res, 403, { ok: false, error: 'missing-trigger-header' }); return false; }
+      return true;
+    };
+    const readBody = (req, limit = 65536) => new Promise((resolve, reject) => {
+      let size = 0;
+      const chunks = [];
+      req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body-too-large')); req.destroy(); return; } chunks.push(c); });
+      req.on('end', () => { try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); } catch (e) { reject(e); } });
+      req.on('error', reject);
     });
-  } else {
-    console.log('[dsh-baidu-mt] no webServer in this composition: settings page unavailable; tools and credential file fallback remain active');
-  }
+    const disposers = [];
+    let stopped = false;
+    let pollTimer = null;
+    const attach = (ws) => {
+      try {
+        disposers.push(ws.register({
+          kind: 'exact', path: '/__local/dsh-baidu-mt/status', auth: 'anonymous',
+          handler: async (req, res) => {
+            if (req.method !== 'GET') { res.setHeader('Allow', 'GET'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+            if (!admitted(req, res, 'status')) return;
+            const p = await resolvePolicy();
+            json(res, 200, { ok: true, ...maskedView(p), grantsRecent: auditTail(5) });
+          },
+        }));
+        disposers.push(ws.register({
+          kind: 'exact', path: '/__local/dsh-baidu-mt/credential', auth: 'anonymous',
+          handler: async (req, res) => {
+            if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+            if (!admitted(req, res, 'credential')) return;
+            let body;
+            try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: String((e && e.message) || e) }); return; }
+            const appid = typeof body.appid === 'string' && body.appid.trim() ? body.appid.trim() : null;
+            const secret = typeof body.secret === 'string' && body.secret.trim() ? body.secret.trim() : null;
+            if (!appid && !secret) { json(res, 400, { ok: false, error: 'nothing-to-save' }); return; }
+            const r = await saveCredentialFields({ appid, secret });
+            if (!r.ok) { json(res, 400, { ok: false, error: r.message }); return; }
+            json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
+          },
+        }));
+        disposers.push(ws.register({
+          kind: 'exact', path: '/__local/dsh-baidu-mt/mode', auth: 'anonymous',
+          handler: async (req, res) => {
+            if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+            if (!admitted(req, res, 'mode')) return;
+            let body;
+            try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: String((e && e.message) || e) }); return; }
+            const r = await saveMode(typeof body.mode === 'string' ? body.mode.trim() : '');
+            if (!r.ok) { json(res, 400, { ok: false, error: r.message }); return; }
+            json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
+          },
+        }));
+      } catch (e) {
+        console.log('[dsh-baidu-mt] route registration failed: ' + (e && e.message));
+        stopped = true;
+        return true;
+      }
+      console.log('[dsh-baidu-mt] settings routes on /__local/dsh-baidu-mt/*');
+      return true;
+    };
+    const tryAttach = () => {
+      const ws = ctx.get('webServer');
+      return ws ? attach(ws) : false;
+    };
+    if (!tryAttach()) {
+      let attempts = 0;
+      const poll = () => {
+        if (stopped) return;
+        if (++attempts > 240) {
+          console.log('[dsh-baidu-mt] no webServer within 60s; settings routes skipped (tools unaffected)');
+          return;
+        }
+        if (!tryAttach()) pollTimer = setTimeout(poll, 250);
+      };
+      pollTimer = setTimeout(poll, 250);
+    }
+    return () => {
+      stopped = true;
+      if (pollTimer) clearTimeout(pollTimer);
+      for (const d of disposers) { try { d(); } catch { /* already gone */ } }
+    };
+  });
 
   // ---------- agent tools -----------------------------------------------------
   ctx.effect(() => ctx.tools.register({
