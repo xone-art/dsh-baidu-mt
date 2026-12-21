@@ -1,0 +1,6 @@
+- insert:
+    - id: baidu-mt-tools
+      name: 'dsh-baidu-mt'
+      config:
+        appid: ''
+        secret: ''

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1b2a4a"/>
+  <path d="M14 34 q0-10 10-10 q4-8 13-6 q9 2 9 10 q6 1 6 7 q0 7-8 7 H22 q-8 0-8-8 z" fill="#7fa8ff" opacity="0.9"/>
+  <text x="32" y="46" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" font-weight="bold" fill="#ffd7e6">MT</text>
+  <path d="M32 56 c-3-3-6-4-6-7 a3.4 3.4 0 0 1 6-2 a3.4 3.4 0 0 1 6 2 c0 3-3 4-6 7 z" fill="#ff6f91"/>
+</svg>
