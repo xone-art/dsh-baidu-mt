@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Supplement kitchen (Baidu MT lane)",
-    "description": "Machine-translates MTool-style game text JSONs through the user's own Baidu Translate API; the assistant only prepares, validates, cleans and merges precise-first, never authoring restricted content. Routing switch (all-through-Baidu vs fallback-for-restricted-only) plus a user-consent gate live in the credential file; recipients of a shared install fill their own keys. baidu_mt_workflow bakes the supplement-clean-merge SOP into one call.",
+    "description": "Machine-translates MTool-style game text JSONs through the user's own Baidu Translate API; the assistant only prepares, validates, cleans and merges precise-first, never authoring restricted content itself. Restricted batches require the user's per-session confirmation on a native card: one answer covers that session, every outcome lands in a local audit ledger, and no agent tool can grant or fabricate consent. Credentials live in the DSH credentials store and are edited only from this settings page, which talks over same-origin routes; the legacy localhost bridge is gone. baidu_mt_workflow bakes the supplement-clean-merge SOP into one call.",
     "detail": "docs/DETAIL.md"
   }
 }

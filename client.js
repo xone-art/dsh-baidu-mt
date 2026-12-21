@@ -1,119 +1,232 @@
-// dsh-baidu-mt client: settings form for 补译小灶 · 百度机译通道.
-// Talks to the host plugin's localhost policy server (127.0.0.1:POLICY_PORT).
-// Writes here are USER acts (settings UI): credentials/mode/consent persist to
-// ~/.dsh/credentials/baidu-mt.json on the user's own machine (share-safe).
+// dsh-baidu-mt client v3: settings panel for 补译小灶 · 百度机译通道.
+// Talks to the host exclusively through SAME-ORIGIN DSH web-server routes
+// (/__local/dsh-baidu-mt/*) — the old standalone 127.0.0.1:47613 server was
+// blocked by browsers as cross-origin and had no authentication; both problems
+// are gone with it. Every write here is a USER act (settings UI); per-session
+// consent for restricted content is granted by the user on a native question
+// card raised by the host tool itself, never from this panel.
 window.__ModuleLoader__.load({
   id: 'dsh-baidu-mt',
   factory(require) {
     const React = require('react');
     const h = React.createElement;
-    const PORT = 47613;
-    const base = 'http://127.0.0.1:' + PORT + '/baidu-mt/policy';
 
-    async function readJson(r) {
-      const text = await r.text();
-      try { return { ok: r.ok, json: JSON.parse(text), raw: text }; }
-      catch { return { ok: r.ok, json: null, raw: text }; }
+    const SLOT = 'settings.section';
+    const TRIGGER = 'x-dsh-baidu-mt';
+    const BASE = '/__local/dsh-baidu-mt/';
+
+    const DICTS = {
+      en: {
+        sectionLabel: 'Baidu MT supplement lane',
+        credentialGroup: 'Credential',
+        appidLabel: 'APP ID',
+        secretLabel: 'Secret key',
+        saveCredential: 'Save credential',
+        current: 'Current',
+        leaveBlank: 'leave blank to keep',
+        modeGroup: 'Routing',
+        modeLabel: 'Mode',
+        modeFallback: 'Only content the AI cannot author itself goes to Baidu (default)',
+        modeAll: 'Every translation may go to Baidu',
+        saveMode: 'Save mode',
+        statusGroup: 'Status',
+        refresh: 'Refresh',
+        storage: 'Storage',
+        version: 'Version',
+        credentialState: 'Credential',
+        configured: 'configured',
+        missing: 'NOT configured',
+        consentExplain: 'Restricted content asks YOU on a native card the first time each session uses the channel; one answer then covers the whole session (asked again after a host restart). Every grant or decline is recorded in a local audit ledger. This panel cannot grant consent — by design.',
+        auditRecent: 'Recent consent audits',
+        noAudit: 'No records yet',
+        saved: 'Saved ✓',
+        loadFailed: 'Could not load status',
+        saveFailed: 'Save failed',
+        auditTypes: { grant: 'granted', decline: 'declined', error: 'error' },
+      },
+      zh: {
+        sectionLabel: '补译小灶 · 百度机译',
+        credentialGroup: '凭证',
+        appidLabel: 'APP ID',
+        secretLabel: '密钥',
+        saveCredential: '保存凭证',
+        current: '当前',
+        leaveBlank: '留空不改',
+        modeGroup: '路由',
+        modeLabel: '模式',
+        modeFallback: '仅 AI 翻译不了的内容走百度（默认）',
+        modeAll: '全部翻译都允许走百度',
+        saveMode: '保存模式',
+        statusGroup: '状态',
+        refresh: '刷新',
+        storage: '存放位置',
+        version: '版本',
+        credentialState: '凭证',
+        configured: '已配置',
+        missing: '未配置',
+        consentExplain: '受限内容会在每个会话首次动用通道时，向你弹出原生确认卡；你的一次回答即可放行整个会话（宿主重启后会再问一次）。每次许可或拒绝都记入本机审计台账。本面板不能替你授予许可——这是有意为之。',
+        auditRecent: '最近的许可审计',
+        noAudit: '暂无记录',
+        saved: '已保存 ✓',
+        loadFailed: '读取状态失败',
+        saveFailed: '保存失败',
+        auditTypes: { grant: '已许可', decline: '已拒绝', error: '出错' },
+      },
+    };
+
+    async function callHost(action, options) {
+      const opts = Object.assign({}, options, {
+        credentials: 'same-origin',
+        headers: Object.assign({ [TRIGGER]: action, 'content-type': 'application/json' }, (options && options.headers) || {}),
+      });
+      const res = await fetch(BASE + action, opts);
+      const text = await res.text();
+      let json = null;
+      try { json = JSON.parse(text); } catch { /* non-JSON body */ }
+      return { ok: res.ok, status: res.status, json, raw: text };
     }
 
-    function PolicyForm() {
+    function Field(props) {
+      const s = props.styles;
+      return h('div', { style: s.row },
+        h('span', { style: s.label }, props.label),
+        props.control,
+      );
+    }
+
+    function PolicyForm(props) {
+      const t = props.translate;
+      const localeCtx = props.localeCtx;
       const [policy, setPolicy] = React.useState(null);
       const [appid, setAppid] = React.useState('');
       const [secret, setSecret] = React.useState('');
       const [mode, setMode] = React.useState('fallback');
-      const [consent, setConsent] = React.useState(false);
-      const [msg, setMsg] = React.useState('');
+      const [msg, setMsg] = React.useState(null); // {kind:'ok'|'err', text}
       const [busy, setBusy] = React.useState(false);
+      // Re-render when the active locale changes so labels stay fresh.
+      const [, setLocaleTick] = React.useState(0);
+      React.useEffect(() => {
+        if (!localeCtx || typeof localeCtx.subscribe !== 'function') return undefined;
+        return localeCtx.subscribe(() => setLocaleTick((x) => (x + 1) % 1000000));
+      }, [localeCtx]);
 
-      const refresh = React.useCallback(async () => {
-        try {
-          const r = await fetch(base, { cache: 'no-store' });
-          const res = await readJson(r);
-          if (!res.ok || !res.json) { setMsg('设置服务 HTTP ' + r.status + '：' + (res.raw || '').slice(0, 90)); return; }
-          setPolicy(res.json);
-          setMode(res.json.mode || 'fallback');
-          setConsent(!!res.json.consent);
-        } catch (e) {
-          setMsg('无法连接设置服务：' + (e && e.message ? e.message : e) + '（插件重载后可重试；也可直接编辑凭证文件）');
-        }
-      }, []);
-      React.useEffect(() => { refresh(); }, [refresh]);
-
-      const save = async () => {
-        setBusy(true); setMsg('');
-        try {
-          const body = { mode };
-          if (appid.trim()) body.appid = appid.trim();
-          if (secret.trim()) body.secret = secret.trim();
-          body.consent = !!consent;
-          if (consent) body.note = 'settings-ui';
-          const r = await fetch(base, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
-          const res = await readJson(r);
-          if (res.ok && res.json && res.json.ok) { setPolicy(res.json.policy); setMsg('已保存 ✓'); setAppid(''); setSecret(''); }
-          else setMsg('保存失败 HTTP ' + r.status + '：' + ((res.json && JSON.stringify(res.json)) || res.raw || '').slice(0, 110));
-        } catch (e) {
-          setMsg('保存失败：' + (e && e.message ? e.message : e));
-        }
+      const refresh = React.useCallback(async (quiet) => {
+        if (!quiet) setBusy(true);
+        const r = await callHost('status');
         setBusy(false);
+        if (!r.ok || !r.json || !r.json.ok) {
+          setMsg({ kind: 'err', text: t('loadFailed') + ' HTTP ' + r.status + (r.json && r.json.error ? ': ' + r.json.error : '') });
+          return;
+        }
+        setPolicy(r.json);
+        setMode(r.json.mode === 'all' ? 'all' : 'fallback');
+        setMsg(null);
+      }, [t]);
+      React.useEffect(() => { refresh(true); }, [refresh]);
+
+      const saveCredential = async () => {
+        if (!appid.trim() && !secret.trim()) return;
+        setBusy(true);
+        const r = await callHost('credential', { method: 'POST', body: JSON.stringify({ appid: appid.trim() || undefined, secret: secret.trim() || undefined }) });
+        setBusy(false);
+        if (r.ok && r.json && r.json.ok) {
+          setPolicy(r.json); setAppid(''); setSecret('');
+          setMsg({ kind: 'ok', text: t('saved') });
+        } else {
+          setMsg({ kind: 'err', text: t('saveFailed') + ' HTTP ' + r.status + (r.json && r.json.error ? ': ' + r.json.error : '') });
+        }
+      };
+
+      const saveMode = async () => {
+        setBusy(true);
+        const r = await callHost('mode', { method: 'POST', body: JSON.stringify({ mode }) });
+        setBusy(false);
+        if (r.ok && r.json && r.json.ok) {
+          setPolicy(r.json);
+          setMsg({ kind: 'ok', text: t('saved') });
+        } else {
+          setMsg({ kind: 'err', text: t('saveFailed') + ' HTTP ' + r.status + (r.json && r.json.error ? ': ' + r.json.error : '') });
+        }
       };
 
       const s = {
-        wrap: { padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '10px', maxWidth: 560 },
+        wrap: { padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '14px', maxWidth: 620 },
+        group: { display: 'flex', flexDirection: 'column', gap: '8px', padding: '10px 12px', borderRadius: 8, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))' },
+        groupTitle: { fontSize: 12, fontWeight: 600, opacity: 0.85 },
         row: { display: 'flex', alignItems: 'center', gap: '8px' },
-        label: { minWidth: 88, fontSize: 12, opacity: 0.75 },
-        input: { flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border, #444)', background: 'var(--dsw-alias-bg-sunken, rgba(127,127,127,0.08))', color: 'inherit' },
-        btn: { padding: '6px 14px', borderRadius: 6, border: '1px solid var(--dsw-alias-border, #444)', background: 'var(--dsw-alias-bg-raised, rgba(127,127,127,0.15))', color: 'inherit', cursor: 'pointer' },
-        note: { fontSize: 12, opacity: 0.7, lineHeight: 1.5 },
-        err: { fontSize: 12, color: '#d66' },
+        label: { minWidth: 88, fontSize: 12, color: 'var(--dsw-alias-label-secondary, rgba(127,127,127,0.9))' },
+        input: { flex: 1, padding: '6px 8px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))', background: 'var(--dsw-alias-bg-sunken, rgba(127,127,127,0.08))', color: 'inherit', fontSize: 13 },
+        btn: { padding: '6px 14px', borderRadius: 6, border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.3))', background: 'var(--dsw-alias-bg-raised, rgba(127,127,127,0.15))', color: 'inherit', cursor: 'pointer', fontSize: 13 },
+        note: { fontSize: 12, opacity: 0.72, lineHeight: 1.55 },
+        mono: { fontFamily: 'var(--dsw-font-mono, monospace)', fontSize: 12 },
+        ok: { fontSize: 12, color: 'var(--dsw-alias-state-success-primary, #2e7d32)' },
+        err: { fontSize: 12, color: 'var(--dsw-alias-state-error-primary, #c62828)' },
       };
 
+      const audits = policy && Array.isArray(policy.grantsRecent) ? policy.grantsRecent : [];
+      const typeWord = (ty) => (t('auditTypes') && t('auditTypes')[ty]) || ty;
+
       return h('div', { style: s.wrap },
-        h('div', { style: s.row },
-          h('span', { style: s.label }, 'APP ID'),
-          h('input', { style: s.input, placeholder: policy && policy.appid ? '当前：' + policy.appid + '（留空不改）' : '填入你的百度 APP ID', value: appid, onChange: (e) => setAppid(e.target.value) }),
-        ),
-        h('div', { style: s.row },
-          h('span', { style: s.label }, '密钥'),
-          h('input', { style: s.input, type: 'password', placeholder: policy && policy.secretSet ? '当前：' + policy.secretMasked + '（留空不改）' : '填入你的百度密钥', value: secret, onChange: (e) => setSecret(e.target.value) }),
-        ),
-        h('div', { style: s.row },
-          h('span', { style: s.label }, '路由开关'),
-          h('select', { style: s.input, value: mode, onChange: (e) => setMode(e.target.value) },
-            h('option', { value: 'fallback' }, '仅 AI 翻译不了的内容走百度（默认）'),
-            h('option', { value: 'all' }, '全部翻译走百度'),
+        // ---- credential group (user-only writes) ----
+        h('div', { style: s.group },
+          h('div', { style: s.groupTitle }, t('credentialGroup')),
+          h(Field, { styles: s, label: t('appidLabel'), control: h('input', { style: s.input, placeholder: policy && policy.appidMasked ? t('current') + ' ' + policy.appidMasked + ' (' + t('leaveBlank') + ')' : t('appidLabel'), value: appid, onChange: (e) => setAppid(e.target.value) }) }),
+          h(Field, { styles: s, label: t('secretLabel'), control: h('input', { style: s.input, type: 'password', placeholder: policy && policy.secretSet ? t('current') + ' **** (' + t('leaveBlank') + ')' : t('secretLabel'), value: secret, onChange: (e) => setSecret(e.target.value) }) }),
+          h('div', { style: s.row },
+            h('button', { type: 'button', style: s.btn, disabled: busy, onClick: saveCredential }, t('saveCredential')),
           ),
         ),
-        h('div', { style: s.row },
-          h('span', { style: s.label }, '同意门'),
-          h('button', {
-            type: 'button', role: 'switch', 'aria-checked': !!consent, style: s.btn,
-            onClick: () => setConsent(!consent),
-          }, consent ? '已同意：受限内容可经百度' : '未同意：受限内容不走百度'),
+        // ---- routing mode ----
+        h('div', { style: s.group },
+          h('div', { style: s.groupTitle }, t('modeGroup')),
+          h(Field, { styles: s, label: t('modeLabel'), control: h('select', { style: s.input, value: mode, onChange: (e) => setMode(e.target.value) },
+            h('option', { value: 'fallback' }, t('modeFallback')),
+            h('option', { value: 'all' }, t('modeAll')),
+          ) }),
+          h('div', { style: s.row },
+            h('button', { type: 'button', style: s.btn, disabled: busy, onClick: saveMode }, t('saveMode')),
+            h('button', { type: 'button', style: s.btn, disabled: busy, onClick: () => refresh(false) }, t('refresh')),
+          ),
         ),
-        h('div', { style: s.row },
-          h('button', { type: 'button', style: s.btn, disabled: busy, onClick: save }, busy ? '保存中…' : '保存设置'),
-          h('button', { type: 'button', style: s.btn, onClick: refresh }, '刷新状态'),
-        ),
-        msg ? h('div', { style: s.err }, msg) : null,
-        h('div', { style: s.note },
+        // ---- status ----
+        h('div', { style: s.group },
+          h('div', { style: s.groupTitle }, t('statusGroup')),
           policy
-            ? ('当前策略：mode=' + policy.mode + '，consent=' + String(policy.consent) + (policy.consentAt ? '（' + policy.consentAt + '）' : '') + '；凭证文件 ' + (policy.file || ''))
-            : '读取中…',
-          h('br'),
-          '凭证只存本机 ~/.dsh/credentials/baidu-mt.json，不进插件包体；分享他人时对方自行填写自己的密钥。同意门为 user-only：仅此处或会话中你亲口同意后方可记录。',
+            ? h('div', { style: Object.assign({}, s.note, s.mono) },
+                t('credentialState') + ': ' + (policy.credentialConfigured ? t('configured') : t('missing'))
+                  + (policy.appidMasked ? ' (' + policy.appidMasked + ')' : ''),
+              )
+            : h('div', { style: s.note }, '…'),
+          policy
+            ? h('div', { style: Object.assign({}, s.note, s.mono) },
+                t('storage') + ': ' + (policy.storage || '?') + ' · ' + t('version') + ': ' + (policy.version || '?'),
+              )
+            : null,
+          h('div', { style: s.note },
+            t('auditRecent') + ': ',
+            audits.length
+              ? audits.map((a, i) => typeWord(a.type) + ' ' + String(a.session || '') + (i < audits.length - 1 ? ' · ' : ''))
+              : t('noAudit'),
+          ),
+          h('div', { style: s.note }, t('consentExplain')),
+          msg ? h('div', { style: msg.kind === 'ok' ? s.ok : s.err }, msg.text) : null,
         ),
       );
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
-        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
-          name: 'plugins.bundle.config', key: 'dsh-baidu-mt',
-        }, PolicyForm));
-        ctx.slots.inject('settings.section', () => ctx.slots.register({
-          name: 'settings.section', id: 'baidu-mt', order: 90, label: '补译小灶 · 百度机译',
-        }, PolicyForm));
+        ctx.locale.register('baiduMt', 'en', DICTS.en);
+        ctx.locale.register('baiduMt', 'zh', DICTS.zh);
+        ctx.locale.register('baiduMt', 'zh-CN', DICTS.zh);
+        const translate = ctx.locale.bind('baiduMt');
+        ctx.slots.inject(SLOT, () =>
+          ctx.slots.register(
+            { name: SLOT, id: 'baidu-mt', order: 90, label: () => translate('sectionLabel') },
+            (slotProps) => h(PolicyForm, Object.assign({}, slotProps, { translate, localeCtx: ctx.locale })),
+          ),
+        );
       },
     };
   },

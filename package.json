@@ -1,8 +1,8 @@
 {
   "name": "dsh-baidu-mt",
-  "version": "2.1.0",
+  "version": "3.0.0",
   "type": "module",
-  "description": "DeepSeek Harness plugin: supplement-lane machine translation of MTool-style game text JSONs through the user's own Baidu Translate API, with routing policy (all/fallback + user-consent gate), a localhost settings UI, precise-first merge, MT-artifact cleanup and a one-call supervised workflow SOP.",
+  "description": "DeepSeek Harness plugin: supplement-lane machine translation of MTool-style game text JSONs through the user's own Baidu Translate API, with per-session native consent for restricted content, credentials in the DSH credentials store, same-origin settings routes, precise-first merge, MT-artifact cleanup and a one-call supervised workflow SOP.",
   "license": "MIT",
   "keywords": ["dsh", "dsh-plugin", "baidu", "translate", "mtool", "localization"],
   "exports": {
@@ -11,10 +11,13 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "core.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
-  "engines": { "dsh": ">=0.2.0" },
+  "files": ["index.js", "core.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "tests"],
+  "engines": { "dsh": "^0.3.0-rc.4" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true }
+  },
+  "scripts": {
+    "test": "node --test tests/"
   }
 }
