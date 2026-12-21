@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const PLUGIN_VERSION = '3.0.0';
+export const PLUGIN_VERSION = '3.1.1';
 export const CKPT_SCHEMA_VERSION = 2;
 
 export const CTRL_RE = /(\\[A-Za-z](?:\[[^\]]*\])?)/g;
@@ -351,6 +351,51 @@ export function runMerge(opts) {
 export function decideGate({ taskKind = 'any', hasGrant = false } = {}) {
   if (taskKind === 'restricted' && !hasGrant) return { action: 'ask' };
   return { action: 'allow' };
+}
+
+// ---- strict boolean coercion (the 'False'-string trap) ------------------------
+// Tool transports may deliver booleans as strings. ONLY genuine booleans and
+// unambiguous spellings count; anything else — including the string 'False',
+// which is truthy in JS and once masqueraded as restricted=true in production
+// (observed live 2026-12-21) — coerces to false. Fail-closed for the
+// restricted claim: an unrecognized flag never buys a confirmation card.
+export function asBool(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'true' || s === '1' || s === 'yes') return true;
+    if (s === '' || s === 'false' || s === '0' || s === 'no') return false;
+  }
+  return false;
+}
+
+// ---- precheck sampling (pure, bounded) -----------------------------------------
+// A restricted claim is never taken at face value: the batch is sampled and an
+// independent judge model verifies it. Sampling caps keep the token cost small.
+export function buildReviewSample(srcs, { maxStrings = 30, maxChars = 3000 } = {}) {
+  const sample = [];
+  let chars = 0;
+  for (const s of srcs) {
+    const str = String(s ?? '');
+    if (sample.length >= maxStrings) break;
+    if (chars + str.length > maxChars && sample.length > 0) break;
+    sample.push(str);
+    chars += str.length;
+  }
+  return { sample, total: srcs.length, covered: sample.length, chars };
+}
+
+// Defensive verdict extraction: the judge must reply with a JSON object; we
+// accept it bare or embedded in prose, and require an explicit boolean.
+export function parseVerdict(text) {
+  if (!text) return null;
+  const m = String(text).match(/\{[\s\S]*\}/);
+  if (!m) return null;
+  try {
+    const j = JSON.parse(m[0]);
+    if (!j || typeof j.restricted !== 'boolean') return null;
+    return { restricted: j.restricted, reason: String(j.reason || '').slice(0, 200) };
+  } catch { return null; }
 }
 
 export async function probe(opts) {

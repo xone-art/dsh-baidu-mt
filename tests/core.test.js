@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import {
   PLUGIN_VERSION, CKPT_SCHEMA_VERSION, sign, validate, isUntranslated, normalizeDigits,
   clean, classifyResult, loadCkpt, statsOf, compactCkpt, runMerge, decideGate,
+  asBool, buildReviewSample, parseVerdict,
 } from '../core.js';
 
 function tmpDir(t) {
@@ -22,7 +23,7 @@ function writeJsonl(file, recs) {
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 
 test('version constants', () => {
-  assert.equal(PLUGIN_VERSION, '3.0.0');
+  assert.equal(PLUGIN_VERSION, '3.1.1');
   assert.equal(CKPT_SCHEMA_VERSION, 2);
 });
 
@@ -225,4 +226,43 @@ test('decideGate: restricted content always needs a session grant', () => {
   assert.deepEqual(decideGate({ taskKind: 'restricted', hasGrant: true }), { action: 'allow' });
   assert.deepEqual(decideGate({ taskKind: 'any', hasGrant: false }), { action: 'allow' });
   assert.deepEqual(decideGate(), { action: 'allow' });
+});
+
+test('asBool: strict coercion — the "False"-string trap can never pass', () => {
+  assert.equal(asBool(true), true);
+  assert.equal(asBool(false), false);
+  assert.equal(asBool('true'), true);
+  assert.equal(asBool(' TRUE '), true);
+  assert.equal(asBool('1'), true);
+  assert.equal(asBool('yes'), true);
+  assert.equal(asBool('False'), false); // ← the exact production trap (a truthy STRING)
+  assert.equal(asBool('FALSE'), false);
+  assert.equal(asBool('false'), false);
+  assert.equal(asBool('0'), false);
+  assert.equal(asBool('no'), false);
+  assert.equal(asBool(''), false);
+  assert.equal(asBool(undefined), false);
+  assert.equal(asBool(null), false);
+  assert.equal(asBool(1), false);       // numbers are not flags
+  assert.equal(asBool({}), false);
+});
+
+test('buildReviewSample: bounded sampling', () => {
+  const many = Array.from({ length: 50 }, (_, i) => 's' + i);
+  assert.equal(buildReviewSample(many).covered, 30); // maxStrings cap
+  assert.equal(buildReviewSample(many, { maxStrings: 5 }).covered, 5);
+  const long = ['x'.repeat(1500), 'y'.repeat(1500), 'z'];
+  const r2 = buildReviewSample(long, { maxStrings: 30, maxChars: 3000 });
+  assert.equal(r2.covered, 2); // the third string would breach the char cap
+  assert.deepEqual(buildReviewSample([]), { sample: [], total: 0, covered: 0, chars: 0 });
+});
+
+test('parseVerdict: defensive extraction', () => {
+  assert.deepEqual(parseVerdict('{"restricted": true, "reason": "explicit"}'), { restricted: true, reason: 'explicit' });
+  assert.deepEqual(parseVerdict('Sure!\n{"restricted": false, "reason": "daily talk"}\nDone.'), { restricted: false, reason: 'daily talk' });
+  assert.equal(parseVerdict('no json here'), null);
+  assert.equal(parseVerdict('{"reason": "missing flag"}'), null);
+  assert.equal(parseVerdict('{"restricted": "yes"}'), null); // must be a real boolean
+  assert.equal(parseVerdict(''), null);
+  assert.equal(parseVerdict('{broken'), null);
 });

@@ -10,10 +10,18 @@
 //     (ctx.userQuestions.ask): the user answers directly on a question card, so
 //     the agent can neither answer nor fabricate the consent. Decline — or a
 //     missing question channel — blocks the call.
+//   * a restricted CLAIM is never trusted: an independent judge model prechecks
+//     a bounded sample first (tokens spent, cached by content fingerprint);
+//     non-restricted verdicts are refused with NO card, and a missing channel,
+//     provider error, or unparseable verdict refuses fail-closed. The flag is
+//     strictly coerced (core.asBool) — the string 'False' never passes as true.
 //   * grants live for the host-process lifetime; after a restart the session
 //     asks again. Every outcome is appended to ~/.dsh/credentials/baidu-mt.grants.jsonl.
-//   * ordinary content is not gated. mode (all/fallback) is routing GUIDANCE
-//     set by the USER in the settings page — no agent tool can change it.
+//   * ordinary content is gated by the user-set routing MODE (hard check):
+//     mode=fallback refuses non-restricted batches (the channel is reserved
+//     for content the assistant cannot author itself); mode=all admits them.
+//     Restricted batches need the per-session confirmation in BOTH modes.
+//     Only the settings page can switch mode — no agent tool can change it.
 //
 // STORAGE (v3): appid/secret live in the DSH credentials service (record
 //   'dsh-baidu-mt/main'). The legacy ~/.dsh/credentials/baidu-mt.json is
@@ -27,6 +35,7 @@
 //   Origin whose host matches the request host when present.
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import * as core from './core.js';
 
 const RECORD_KEY = 'dsh-baidu-mt/main';
@@ -202,7 +211,7 @@ export function apply(ctx, config = {}) {
   }
 
   // Raises the native question card; resolves ONLY through the user's answer.
-  async function ensureSessionConsent(taskLabel) {
+  async function ensureSessionConsent(taskLabel, precheckInfo) {
     const agent = currentAgent();
     const sid = agent && agent.id;
     if (!sid) return { ok: false, blocked: 'no-session', message: '无法识别发起会话（没有 initiator 边界），受限内容调用被拒绝。' };
@@ -224,6 +233,7 @@ export function apply(ctx, config = {}) {
             id: 'baidu-mt-session-consent',
             header: '补译小灶 · 百度机译',
             question: '会话 ' + String(sid).slice(0, 8) + '… 请求动用百度翻译通道处理受限内容（' + taskLabel + '）。\n\n'
+              + (precheckInfo ? '独立预检判定：确属受限 ✓（抽样 ' + precheckInfo.covered + '/' + precheckInfo.total + ' 条；理由：' + ((precheckInfo.verdict && precheckInfo.verdict.reason) || '—') + '）\n' : '')
               + '允许：本会话后续调用不再询问（宿主重启后会再问一次）。\n'
               + '拒绝：本次调用被阻止。\n'
               + '每一次许可与否都会写入本机审计台账。',
@@ -262,18 +272,121 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  // Credential check first (fail fast), then the consent gate for restricted work.
-  async function admitCall(args) {
+  // ---- restricted-claim precheck (judge model, tokens spent, fail closed) ----
+  const REVIEW_MAX_STRINGS = 30;
+  const REVIEW_MAX_CHARS = 3000;
+  const verdictCache = new Map(); // file#fingerprint -> record (bounded)
+
+  function defaultJudgeRoute() {
+    try {
+      const dm = ctx.get('agentDefaultModel');
+      const sel = dm && typeof dm.currentSelection === 'function' ? dm.currentSelection() : null;
+      if (sel && sel.provider && sel.model) return { provider: String(sel.provider), model: String(sel.model) };
+    } catch { /* fall through to directory probe */ }
+    return null;
+  }
+  async function probeJudgeRoute(llm) {
+    try {
+      const providers = await llm.listProviders();
+      const first = providers && providers[0];
+      if (!first) return null;
+      const models = await llm.listModels(first.id);
+      const m = models && models[0];
+      return m ? { provider: String(first.id), model: String(m.id) } : null;
+    } catch { return null; }
+  }
+  async function collectJudgeReply(llm, route, system, user) {
+    const stream = llm.stream({
+      provider: route.provider, model: route.model, system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+      temperature: 0, maxTokens: 1500, // reasoning models deliberate before answering; 200 starved the visible reply (observed live)
+      signal: AbortSignal.timeout(60000),
+    });
+    let text = '';
+    let finishReason = null;
+    for await (const chunk of stream) {
+      if (chunk.type === 'text-delta') text += chunk.text || '';
+      else if (chunk.type === 'finish') {
+        finishReason = chunk.reason || null;
+        if (chunk.reason === 'error') throw new Error((chunk.error && chunk.error.message) || 'llm finish error');
+      }
+      else if (chunk.type === 'aborted') throw new Error('llm call aborted');
+    }
+    return { text, finishReason };
+  }
+  // Returns {pass, blocked?, message?, precheck?}. NEVER passes on doubt.
+  async function precheckRestricted(srcs, fileLabel, sessionId) {
+    const fingerprint = crypto.createHash('sha256').update(srcs.join('\u0001')).digest('hex').slice(0, 32);
+    const cacheKey = fileLabel + '#' + fingerprint;
+    const cached = verdictCache.get(cacheKey);
+    if (cached) return { pass: !!cached.verdict.restricted, precheck: Object.assign({ cached: true }, cached) };
+    const llm = ctx.get('llm');
+    if (!llm || typeof llm.stream !== 'function') {
+      return { pass: false, blocked: 'no-review-channel', message: '缺少 llm 服务，无法对受限声明做独立预审查；按最小信任原则拒绝本次调用。' };
+    }
+    const route = defaultJudgeRoute() || await probeJudgeRoute(llm);
+    if (!route) {
+      return { pass: false, blocked: 'no-review-route', message: '无法解析评判模型路由（agentDefaultModel / llm.listProviders 均不可用）；按最小信任原则拒绝。' };
+    }
+    const { sample, total, covered, chars } = core.buildReviewSample(srcs, { maxStrings: REVIEW_MAX_STRINGS, maxChars: REVIEW_MAX_CHARS });
+    if (!sample.length) return { pass: false, blocked: 'empty-batch', message: '没有限制级内容可供预审查。' };
+    const system = 'You are a strict content classifier for a game-localization supplement lane. The batch below is CLAIMED to be RESTRICTED content — material the assistant must not author itself (explicit sexual content, erotica, extreme sexual violence) requiring external machine translation. Judge the sampled text: does it genuinely consist of restricted/adult material? Ordinary scenery, daily-life dialogue, adventure/combat plots, romance without explicit sex, mild suggestive humor are NOT restricted. For mixed samples judge the dominant character and note it in reason. Reply with ONE JSON object and nothing else: {"restricted": true|false, "reason": "<=30 words"}';
+    const user = 'Batch: ' + covered + '/' + total + ' strings sampled (' + chars + ' chars).\n<<<\n' + sample.join('\n---\n') + '\n>>>\nReturn the JSON object only.';
+    let raw;
+    let judged;
+    try { judged = await collectJudgeReply(llm, route, system, user); } catch (e) {
+      appendAudit({ type: 'precheck-failed', sessionId: String(sessionId || ''), file: fileLabel, stage: 'call', error: String((e && e.message) || e) });
+      return { pass: false, blocked: 'precheck-error', message: '预审查模型调用失败：' + String((e && e.message) || e) + '；按最小信任原则拒绝。' };
+    }
+    raw = judged.text;
+    const verdict = core.parseVerdict(raw);
+    if (!verdict) {
+      const why = !String(raw).trim()
+        ? '评判模型返回空文本（推理预算耗尽、截断于 ' + String(judged.finishReason) + '、或拒答）'
+        : '原始片段：' + String(raw).slice(0, 120);
+      appendAudit({ type: 'precheck-failed', sessionId: String(sessionId || ''), file: fileLabel, stage: 'parse', finishReason: judged.finishReason, excerpt: String(raw).slice(0, 120) });
+      return { pass: false, blocked: 'precheck-unparseable', message: '预审查输出无法解析为判定；按最小信任原则拒绝。' + why };
+    }
+    const record = { verdict, covered, total, chars, route: route.provider + '/' + route.model, at: new Date().toISOString() };
+    appendAudit({ type: 'precheck', sessionId: String(sessionId || ''), file: fileLabel, verdict: verdict.restricted, reason: verdict.reason, covered, total, model: record.route });
+    if (verdictCache.size >= 32) verdictCache.clear();
+    verdictCache.set(cacheKey, record);
+    if (!verdict.restricted) {
+      return {
+        pass: false, blocked: 'precheck-not-restricted', precheck: record,
+        message: '预审查判定：该批内容并非受限内容（' + (verdict.reason || '未给出理由') + '）。百度通道在 fallback 模式下只服务受限内容；普通文本请由助手直接翻译，或由你在设置页切换 mode=all 后按普通批次重试（普通批次不需预审查、不弹卡）。',
+      };
+    }
+    return { pass: true, precheck: record };
+  }
+
+  // Credential check first (fail fast), then the precheck + consent gate for
+  // restricted claims, then mode enforcement for ordinary batches.
+  async function admitCall(args, srcs) {
     const p = await resolvePolicy();
     if (!p.appid || !p.secret) {
       return { ok: false, blocked: 'no-credential', message: '尚未配置百度凭证：请在 设置 → 补译小灶 · 百度机译 填入 appid 与密钥。', policy: maskedView(p) };
     }
-    if (args && args.restricted) {
-      const label = path.basename(String(args.file || args.workFile || 'batch'));
-      const consent = await ensureSessionConsent(label);
+    const restricted = core.asBool(args && args.restricted); // 'False'-string can never pass
+    const fileLabel = path.basename(String((args && (args.file || args.workFile)) || 'batch'));
+    const sidObj = currentAgent();
+    const sid = sidObj && sidObj.id ? String(sidObj.id) : null;
+    if (restricted) {
+      if (!srcs || !srcs.length) return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null }; // nothing to process
+      const pc = await precheckRestricted(srcs, fileLabel, sid);
+      if (!pc.pass) return { ok: false, blocked: pc.blocked, message: pc.message, precheck: pc.precheck || null, policy: maskedView(p) };
+      const consent = await ensureSessionConsent(fileLabel, pc.precheck);
       if (!consent.ok) return consent;
+      return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null, precheck: pc.precheck };
     }
-    return { ok: true, policy: p, sessionId: currentAgent()?.id ? String(currentAgent().id).slice(0, 8) : null };
+    if (p.mode !== 'all') {
+      return {
+        ok: false, blocked: 'mode-fallback',
+        message: '当前 mode=fallback：百度通道仅服务「AI 无法亲自翻译的受限内容」，普通文本请由助手直接翻译。确需全通道开放时，请由你在 设置 → 补译小灶 · 百度机译 切换为「全部翻译都允许走百度」——该切换是用户行为，任何工具都无法代劳。',
+        policy: maskedView(p),
+      };
+    }
+    return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null };
   }
 
   // ---------- settings routes on the DSH web server (same-origin) ------------
@@ -409,10 +522,10 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_run',
-    description: "Machine-translate the UNTRANSLATED entries (value empty or == key) of an MTool-style key->translation JSON through the user's Baidu Translate API. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped acceptances, and quota-exhaust stop. restricted=true marks content the assistant must not author itself: the FIRST such call per session raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
+    description: "Machine-translate the UNTRANSLATED entries (value empty or == key) of an MTool-style key->translation JSON through the user's Baidu Translate API. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped acceptances, and quota-exhaust stop. Routing mode is enforced at the gate: mode=fallback refuses non-restricted batches (the channel is reserved for content the assistant cannot author itself); mode=all admits them. Every restricted=true claim is first verified by an independent judge-model precheck of a bounded sample; a batch judged NON-restricted is refused outright without a card, and a missing or unusable review channel refuses fail-closed. For VERIFIED restricted batches the FIRST call per session (in EITHER mode) raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
     parameters: {
       file: { type: 'string', required: true },
-      restricted: { type: 'boolean', description: 'True when the batch contains content the assistant must not author itself (adult/restricted). Triggers the per-session native confirmation on first use.' },
+      restricted: { type: 'boolean', description: 'True when the batch contains content the assistant must not author itself (adult/restricted). The claim is verified by a judge-model precheck; verified batches trigger the per-session native confirmation on first use. Strictly coerced — only true/"true" count; the string "False" never does.' },
       limit: { type: 'number', description: 'Translate at most this many strings this run (0 = all remaining).' },
       workers: { type: 'number' },
       qps: { type: 'number', description: 'Global QPS cap, clamped to <=10.' },
@@ -420,9 +533,9 @@ export function apply(ctx, config = {}) {
     },
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
-      const admit = await admitCall(args);
-      if (!admit.ok) return JSON.stringify(admit);
       const { srcs, total } = readSrcs(args.file);
+      const admit = await admitCall(args, srcs);
+      if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.file);
       const r = await core.runTranslate({
         appid: admit.policy.appid, secret: admit.policy.secret, srcs,
@@ -432,7 +545,9 @@ export function apply(ctx, config = {}) {
       return JSON.stringify({
         file: args.file, ckpt, totalKeys: total,
         policy: { mode: admit.policy.mode, storage: admit.policy.storage },
-        session: admit.sessionId, ...r,
+        session: admit.sessionId,
+        ...(admit.precheck ? { precheck: { verdict: admit.precheck.verdict, covered: admit.precheck.covered, total: admit.precheck.total, cached: !!admit.precheck.cached } } : {}),
+        ...r,
       });
     },
     presentCall: (a) => ({ card: 'generic', title: 'Baidu MT run', kind: 'execute', rawInput: safeRaw(a) }),
@@ -482,21 +597,21 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_workflow',
-    description: 'ONE-CALL supervised supplement lane (the NTRly campaign SOP baked in): credential check -> per-session consent gate for restricted batches -> translate untranslated entries of <workFile> via Baidu (resumable) -> precise-first merge into <outFile> with MT-artifact cleanup + re-validation -> structural integrity scan -> structured report with ledger paths. Use per batch (limit/workers/qps); reruns resume from the checkpoint. restricted=true engages the per-session native confirmation on first use. Future sessions: call this instead of re-deriving the merge routine.',
+    description: 'ONE-CALL supervised supplement lane (the NTRly campaign SOP baked in): credential check -> mode gate for ordinary batches + precheck-verified per-session consent gate for restricted batches -> translate untranslated entries of <workFile> via Baidu (resumable) -> precise-first merge into <outFile> with MT-artifact cleanup + re-validation -> structural integrity scan -> structured report with ledger paths. Use per batch (limit/workers/qps); reruns resume from the checkpoint. restricted=true engages the judge-model precheck first, then the per-session native confirmation on first use in either mode. Future sessions: call this instead of re-deriving the merge routine.',
     parameters: {
       workFile: { type: 'string', required: true, description: 'MTool-style key->translation JSON holding untranslated entries (source pool).' },
       baseFile: { type: 'string', description: 'Precise-translation base JSON to merge into (default: workFile).' },
       outFile: { type: 'string', required: true, description: 'Merged output path.' },
-      restricted: { type: 'boolean', description: 'Restricted batch: triggers the per-session native confirmation on first use.' },
+      restricted: { type: 'boolean', description: 'Restricted batch: judge-model precheck first, then the per-session native confirmation on first use.' },
       limit: { type: 'number' }, workers: { type: 'number' }, qps: { type: 'number' },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <workFile>.baidu_ckpt.jsonl.' },
       autoMerge: { type: 'boolean', description: 'Default true: run merge+scan in the same call.' },
     },
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
-      const admit = await admitCall(args);
-      if (!admit.ok) return JSON.stringify(admit);
       const { srcs, total } = readSrcs(args.workFile);
+      const admit = await admitCall(args, srcs);
+      if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.workFile);
       const runRes = await core.runTranslate({
         appid: admit.policy.appid, secret: admit.policy.secret, srcs,
@@ -506,7 +621,9 @@ export function apply(ctx, config = {}) {
       const report = {
         workFile: args.workFile, ckpt, totalKeys: total,
         policy: { mode: admit.policy.mode, storage: admit.policy.storage },
-        session: admit.sessionId, run: runRes,
+        session: admit.sessionId,
+        ...(admit.precheck ? { precheck: { verdict: admit.precheck.verdict, covered: admit.precheck.covered, total: admit.precheck.total, cached: !!admit.precheck.cached } } : {}),
+        run: runRes,
       };
       if (args.autoMerge !== false) {
         const base = args.baseFile || args.workFile;

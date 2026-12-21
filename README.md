@@ -13,6 +13,13 @@ DeepSeek Harness 插件：把 MTool 式游戏文本（key→译文 JSON）经**�
    智能体无法代答、无法伪造；同意后本会话畅通，宿主重启后再问。每次许可/拒绝/
    错误都追加写入 `~/.dsh/credentials/baidu-mt.grants.jsonl` 审计台账。
    子代理来源的受限调用一律拒绝（问题服务对 delegated caller 说不）。
+   普通批次由 mode 硬性把关：`fallback` 拒绝（通道专供受限内容）、`all` 放行；
+   受限内容在两种模式下都要过这道门。
+   `restricted` 声明本身不再被轻信：每个受限批次先由独立评判模型做抽样预审查
+   （≤30 条 / ≤3000 字符，消耗少量 token，结果按内容指纹缓存）；判定非受限 →
+   直接拒绝、不弹卡；预审查通道不可用或输出不可解析 → 按最小信任原则拒绝
+   （fail-closed）。布尔参数严格强制转换（core.asBool）——字符串 "False"
+   永远不可能再冒充 true。每次预审查与许可/拒绝都写入审计台账。
 2. **凭证迁入 DSH credentials 服务**。记录键 `dsh-baidu-mt/main`；旧文件
    `~/.dsh/credentials/baidu-mt.json` 在激活时一次性迁移（写后校验成功才落
    tombstone，不留秘密副本）。无 credentials 服务的配置（headless）自动回退旧文件。
