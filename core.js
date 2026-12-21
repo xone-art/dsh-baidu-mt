@@ -205,8 +205,9 @@ export function statsOf(ckptPath) {
     }
     const probs = r.probs || [];
     if (probs.includes('net-fail')) { netFail++; }
+    else if (probs.includes('api-empty')) { apiEmpty++; }
     else if (probs.length) { quarantined++; }
-    else { apiEmpty++; }
+    else { apiEmpty++; } // defensive: not-ok without probs still counts as empty
     for (const p of probs) {
       const k = p.split('>')[0];
       reasons[k] = (reasons[k] || 0) + 1;

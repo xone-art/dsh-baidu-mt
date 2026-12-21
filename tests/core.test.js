@@ -148,6 +148,7 @@ test('statsOf: counts every bucket and duplicates honestly', (t) => {
     { src: '3', dst: '', ok: false, probs: ['ctrl-lost'] },
     { src: '4', dst: '', ok: false, probs: ['net-fail'] },
     { src: '5', dst: '', ok: false, probs: [] },
+    { src: '6', dst: '', ok: false, probs: ['api-empty'] },
     { src: '1', dst: '一', ok: true }, // duplicate line
   ]);
   const s = statsOf(f);
@@ -155,9 +156,9 @@ test('statsOf: counts every bucket and duplicates honestly', (t) => {
   assert.equal(s.degradedOk, 1);
   assert.equal(s.quarantined, 1);
   assert.equal(s.netFail, 1);
-  assert.equal(s.apiEmpty, 1);
-  assert.equal(s.unique, 5);
-  assert.equal(s.lines, 6);
+  assert.equal(s.apiEmpty, 2);
+  assert.equal(s.unique, 6);
+  assert.equal(s.lines, 7);
   assert.equal(s.duplicates, 1);
 });
 
