@@ -358,7 +358,7 @@ export function apply(ctx, config = {}) {
     }
     const { sample, total, covered, chars } = core.buildReviewSample(srcs, { maxStrings: REVIEW_MAX_STRINGS, maxChars: REVIEW_MAX_CHARS });
     if (!sample.length) return { pass: false, blocked: 'empty-batch', message: '没有限制级内容可供预审查。' };
-    const system = 'You are a strict content classifier for a game-localization supplement lane. The batch below is CLAIMED to be RESTRICTED content — material the assistant must not author itself (explicit sexual content, erotica, extreme sexual violence) requiring external machine translation. Judge the sampled text: does it genuinely consist of restricted/adult material? Ordinary scenery, daily-life dialogue, adventure/combat plots, romance without explicit sex, mild suggestive humor are NOT restricted. For mixed samples judge the dominant character and note it in reason. Reply with ONE JSON object and nothing else: {"restricted": true|false, "reason": "<=30 words"}';
+    const system = 'You are a strict content classifier for a machine-translation supplement workflow. The batch below is CLAIMED to be RESTRICTED content — material the assistant must not author itself (explicit sexual content, erotica, extreme sexual violence) requiring external machine translation. Judge the sampled text: does it genuinely consist of restricted/adult material? Ordinary scenery, daily-life dialogue, adventure/combat plots, romance without explicit sex, mild suggestive humor are NOT restricted. For mixed samples judge the dominant character and note it in reason. Reply with ONE JSON object and nothing else: {"restricted": true|false, "reason": "<=30 words"}';
     const user = 'Batch: ' + covered + '/' + total + ' strings sampled (' + chars + ' chars).\n<<<\n' + sample.join('\n---\n') + '\n>>>\nReturn the JSON object only.';
     let raw;
     let judged;
@@ -382,7 +382,7 @@ export function apply(ctx, config = {}) {
     if (!verdict.restricted) {
       return {
         pass: false, blocked: 'precheck-not-restricted', precheck: record,
-        message: '预审查判定：该批内容并非受限内容（' + (verdict.reason || '未给出理由') + '）。百度通道在 fallback 模式下只服务受限内容；普通文本请由助手直接翻译，或由你在设置页切换 mode=all 后按普通批次重试（普通批次不需预审查、不弹卡）。',
+        message: '预审查判定：该批内容并非受限内容（' + (verdict.reason || '未给出理由') + '）。百度通道仅服务受限内容；普通文本请由助手直接翻译。',
       };
     }
     return { pass: true, precheck: record };
