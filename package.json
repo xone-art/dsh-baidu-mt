@@ -1,10 +1,10 @@
 {
   "name": "dsh-baidu-mt",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "type": "module",
-  "description": "DeepSeek Harness plugin: supplement-lane machine translation of MTool-style game text JSONs through the user's own Baidu Translate API, with per-session native consent for restricted content, credentials in the DSH credentials store, same-origin settings routes, precise-first merge, MT-artifact cleanup and a one-call supervised workflow SOP.",
+  "description": "DeepSeek Harness plugin: machine-translation channel for structured text files (JSON incl. nested & paired source/target, CSV/TSV, SRT, plain text) served by the user's own Baidu Translate account — resumable checkpoints, structural validation with quarantine, MT-artifact cleanup, precise-first atomic merge, user-controlled routing mode, judge-model precheck plus per-session native confirmation for restricted batches, and a local audit ledger.",
   "license": "MIT",
-  "keywords": ["dsh", "dsh-plugin", "baidu", "translate", "mtool", "localization"],
+  "keywords": ["dsh", "dsh-plugin", "baidu", "translate", "localization", "json", "csv", "srt"],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

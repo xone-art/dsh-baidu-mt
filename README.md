@@ -1,77 +1,64 @@
-# dsh-baidu-mt v3.0.0
+# dsh-baidu-mt · 百度机译通道
 
-DeepSeek Harness 插件：把 MTool 式游戏文本（key→译文 JSON）经**用户自有百度翻译 API**
-机译补全的"边界安全外包通道"。
+基于**用户自有百度翻译开放平台账号**的结构化文本机器翻译通道插件。
 
-## 边界契约（重要）
-译文**生成者 = 用户的外部百度服务**；插件与助手只负责：备料、传输、结构校验、
-机械清洗、精翻优先合并。助手自身不撰写受限内容；本插件是此类内容的合法出口。
+## 边界契约
+译文**生成者 = 用户的外部百度服务**。插件与助手只负责：备料、传输、结构校验、
+机械清洗、精确优先合并。助手自身不撰写受限内容；本插件是此类内容的合规出口。
 
-## v3 变更一览（2026-12-21 优化）
-1. **同意门重造：每会话原生确认**。受限批次（`restricted=true`）在每个会话首次
-   调用时，由插件直接向用户弹原生确认卡（`userQuestions.ask`）——用户亲答才生效，
-   智能体无法代答、无法伪造；同意后本会话畅通，宿主重启后再问。每次许可/拒绝/
-   错误都追加写入 `~/.dsh/credentials/baidu-mt.grants.jsonl` 审计台账。
-   子代理来源的受限调用一律拒绝（问题服务对 delegated caller 说不）。
-   普通批次由 mode 硬性把关：`fallback` 拒绝（通道专供受限内容）、`all` 放行；
-   受限内容在两种模式下都要过这道门。
-   `restricted` 声明本身不再被轻信：每个受限批次先由独立评判模型做抽样预审查
-   （≤30 条 / ≤3000 字符，消耗少量 token，结果按内容指纹缓存）；判定非受限 →
-   直接拒绝、不弹卡；预审查通道不可用或输出不可解析 → 按最小信任原则拒绝
-   （fail-closed）。布尔参数严格强制转换（core.asBool）——字符串 "False"
-   永远不可能再冒充 true。每次预审查与许可/拒绝都写入审计台账。
-2. **凭证迁入 DSH credentials 服务**。记录键 `dsh-baidu-mt/main`；旧文件
-   `~/.dsh/credentials/baidu-mt.json` 在激活时一次性迁移（写后校验成功才落
-   tombstone，不留秘密副本）。无 credentials 服务的配置（headless）自动回退旧文件。
-   解析顺序：credentials 记录 → 环境变量 → 旧文件。
-3. **设置面板改走同源路由**。`/__local/dsh-baidu-mt/{status,credential,mode}`
-   注册在 DSH webServer 上，前端相对路径 fetch；旧的 127.0.0.1:47613 自建桥
-   （跨源被浏览器拦截、且零认证）整体退役。路由要求自定义触发头
-   `x-dsh-baidu-mt`（强制 CORS 预检）且 Origin 存在时必须与请求 Host 一致。
-4. **工具面收紧**。`appid/secret` 不再是任何工具的参数（密钥永不进会话日志与
-   UI 卡片）；`baidu_mt_policy` 变为只读（改 mode/凭证是设置页的用户行为，
-   智能体工具无权更改策略）；`presentCall` 对密钥形状字段一律打码。
-5. **质量修复**（详见下节与 `tests/core.test.js` 黄金夹具，17 项全绿）：
-   - 数字擦除全角感知：`３つ→3个` 这类合法转换不再被误杀；
-   - `ctrl-dropped` 单列 **degraded** 桶单独计数汇报，不再混入 ok；
-   - `net-fail`（重试耗尽）与 `api-empty`（HTTP 200 空回，常见于内容过滤）区分；
-   - `readSrcs` 与 `runMerge` 共用唯一"未翻译"谓词 `isUntranslated`
-     （undefined/null/空串/==键；空白串视为既有译文，绝不覆盖）；
-   - 检查点 schema v2：带 `ts`；加载器容忍 v1 并把毒记录（`ok:true` 空 dst）
-     规范化为不可信；胜者规则唯一化（last-ok-wins，失败记录保留首条占位）；
-   - `statsOf` 对缺失检查点报 `checkpoint-not-found` + 解析路径，不再静默全零；
-   - `compactCkpt` 去重压实（原子写）；`runMerge` 原子写（tmp+rename）；
-   - 54003 限速自适应冷却（指数退避，封顶 30s），54004 配额枯竭整批即停；
-   - 清除死代码（`stats.append?.` 等）。
+## 支持的文件格式
+| 格式 | 口径 | 说明 |
+| --- | --- | --- |
+| `json`（自包含） | 键即原文，值为空/null/回显键 = 未翻译 | 兼容 MTool 平面导出；支持任意嵌套（对象叶）；数组元素与 `MTool_Meta*` 跳过 |
+| `json`（配对） | `sourceFile` 提供原文树，运行文件为目标树 | 按属性路径对齐；目标缺失/空/回显的叶填译，缺失的键自动创建；已有真译文绝不覆盖 |
+| `csv` / `tsv` | `columns="源列,目标列[,header]"`（默认 `0,1`） | RFC4180 引号解析与回填；`all:true` 可重译已填行（检查点仍去重计费） |
+| `srt` | 字幕 cue 文本 | 时间轴/序号/非 cue 块原样保留；多行 cue 整块为单元 |
+| `text` | 按非空行 | 空行、EOL 风格（LF/CRLF）、末尾换行原样保留 |
+
+格式按扩展名或内容嗅探自动识别，`format` 参数可显式覆盖；`from`/`to` 可调翻译方向
+（默认 `auto`→`zh`）。
+
+## 流水线与门禁
+1. **凭证检查**：credentials 服务记录 → 环境变量 → 旧文件回退；工具不接受密钥参数。
+2. **模式硬门**：`fallback` 拒绝非受限批次（通道专供 AI 无法亲自翻译的内容）；`all` 放行普通批次。mode 只能由用户在设置页切换。
+3. **受限声明预审查**：每个 `restricted=true` 批次先由独立评判模型抽样审查（≤30 条/≤3000 字符，按内容指纹缓存）；判定非受限 → 直接拒绝、不弹卡；通道缺失/调用失败/输出不可解析 → 最小信任拒绝（fail-closed）。布尔参数严格强制转换，字符串 `"False"` 永远不可能冒充 `true`。
+4. **每会话原生确认**：确属受限的批次，会话首次调用弹原生确认卡（user-only，智能体无法代答/伪造）；一次放行整个会话，宿主重启后再问；子代理来源一律拒绝。
+5. **翻译执行**：并发 worker、全局 QPS 帽（≤10）、54003 自适应冷却、54004 配额枯竭即停、断点续传（检查点按原文缓存，跨格式通用，重复原文只付费一次）。
+6. **结构校验分桶**：ok / degradedOk（控制码被整体丢弃的降级接受，单独计数）/ quarantined（ctrl/换行/%占位符失配隔离）/ net-fail（网络重试耗尽）/ api-empty（HTTP 200 空回）。
+7. **清洗与合并**：弯引号复位、全角感知的幻觉数字剔除（控制码令牌内部神圣不可侵）、反斜杠卫生；清洗后复验，失格者入回退台账；精确优先合并；原子写出（tmp+rename），底档不动。
+
+## 凭证与隐私
+- appid/secret 存于 **DSH credentials 服务**（记录 `dsh-baidu-mt/main`）；旧版 `~/.dsh/credentials/baidu-mt.json` 首次激活时自动迁移为 tombstone。
+- 设置页（设置 → 百度机译通道）是凭证与 mode 的唯一写入口，经 DSH webServer 同源路由通信；分享插件时对方自填自己的密钥。
+- 审计台账 `~/.dsh/credentials/baidu-mt.grants.jsonl` 记录每次预审查、许可、拒绝。
+- 插件元数据与文档**不包含任何用户项目、翻译内容或来历信息**。
 
 ## 工具
 | 工具 | 作用 |
 | --- | --- |
-| `baidu_mt_probe` | 一条小请求验凭证/配额状态（ok/sample 或错误码；54001 签名、54003 限速、54004 配额） |
-| `baidu_mt_policy` | **只读**：掩码策略 + 最近许可审计；改 mode/凭证请去设置页 |
-| `baidu_mt_run` | 翻译未译条目：并发 worker + 全局 QPS 帽(≤10)、断点续传（`<file>.baidu_ckpt.jsonl` 或显式 `ckptFile`）、逐条结构校验、degraded/net-fail/api-empty 分桶、配额即停；`restricted=true` 触发每会话原生确认 |
-| `baidu_mt_stats` | 检查点统计（诚实报告缺失）；`compact:true` 先压实再报 |
-| `baidu_mt_merge` | 精翻优先合并 + 机械清洗 + 复验回退账本；原子写出新文件，不动底档 |
-| `baidu_mt_workflow` | 一键 SOP：凭证检查 → 同意门 → 分批翻译 → 合并 → 完整性扫描 → 结构化报告 |
+| `baidu_mt_probe` | 一条小请求验凭证/配额（54001 签名、54003 限速、54004 配额） |
+| `baidu_mt_policy` | **只读**掩码策略 + 最近审计事件 |
+| `baidu_mt_run` | 翻译工作池：`file` + `format/sourceFile/columns/all/from/to` + `restricted/limit/workers/qps/ckptFile` |
+| `baidu_mt_stats` | 检查点统计（缺失诚实报错）；`compact:true` 先去重压实 |
+| `baidu_mt_merge` | 把检查点结果清洗+复验后精确优先应用到任意格式副本，原子写出 |
+| `baidu_mt_workflow` | 一键 SOP：门禁 → 翻译 → 合并 → 完整性扫描 → 结构化报告 |
 
-## 实测勘误表（2026-12-21 战役遗产，勿再踩）
+## 检查点语义
+schema v2（每条带 `ts`）；加载器容忍 v1 并把毒记录（`ok:true` 空译文）规范化为不可信；
+胜者规则唯一：last-ok-wins，失败记录保留首条占位。
+
+## 实测注意事项（百度 API 通识）
 - 签名必须 `md5(APPID + q + salt + 密钥)`——漏 APPID 前缀 = 54001。
-- `from='auto'`, `to='zh'`——显式 `from='ja'` 会被某些账户拒（58001）。
-- 送译用**原样文本**：私用区哨兵字符会投毒百度接口。
+- `from='auto'`, `to='zh'` 最稳——显式 `from='ja'` 可能被某些账户拒（58001）。
+- 送译用**原样文本**：私用区哨兵字符会投毒接口。
 - 源文含中文前缀会让 auto 检出 zh → zh→zh 空回；喂纯原文。
-- 54003 = 限速（退避重试）；54004 = 配额枯竭（整批即停，断点可续）。
-- JS 空数组 truthy：判定成功必须 `probs.length === 0`，不是 `!probs`。
-- 百度对强露骨内容可能直接空回（计入 api-empty）：该通道无法强译，此类条目应另寻出路。
+- 54003 = 限速（自适应退避）；54004 = 配额枯竭（整批即停，断点可续）。
+- JS 空数组 truthy：成功判定必须 `probs.length === 0`。
+- 百度可能对敏感内容直接空回（计入 api-empty）：该通道无法强译，此类条目需另寻出路。
 
-## 测试
+## 测试与升级
 ```
-node --test tests/        # 或 npm test（需 Node ≥ 18）
+node --test tests/        # 30 项黄金夹具（npm test）
 ```
-黄金夹具覆盖：签名拼接序、结构校验、全角数字清洗、ctrl 令牌内部神圣性、
-反斜杠卫生、degraded/net-fail/api-empty 分桶、检查点胜者规则与毒记录规范化、
-压实、精翻优先合并（含回退账本与原子写）、同意门判定矩阵。
-
-## 安装 / 升级
-本地目录链接安装（`plugin_manager install_bundle` / `dsh plugin add`）。升级已装插件：
-磁盘文件变更后调用 `set_plugin {target:'baidu-mt-tools', enabled:true}` 触发 recompose
-即可热重载，无需重启。首次以 v3 激活时会自动完成旧凭证文件迁移。
+本地链接安装；文件变更后 `set_plugin {target:'include:baidu-mt-tools', enabled:true}`
+触发 recompose；若怀疑模块未换新，用 禁用→启用 完整循环强制重载（以版本号为准绳）。

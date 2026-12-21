@@ -1,5 +1,5 @@
-// Golden fixtures for dsh-baidu-mt core v3 — every landmine the 2026-12-21
-// NTRly campaign stepped on gets a regression test here. Run: node --test tests/
+// Golden fixtures for dsh-baidu-mt core — every landmine from production runs
+// of the Baidu Translate API gets a regression test here. Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,6 +10,7 @@ import {
   PLUGIN_VERSION, CKPT_SCHEMA_VERSION, sign, validate, isUntranslated, normalizeDigits,
   clean, classifyResult, loadCkpt, statsOf, compactCkpt, runMerge, decideGate,
   asBool, buildReviewSample, parseVerdict,
+  detectFormat, parseDelimited, serializeDelimited, parseColumns, readUnits, applyUnits, okResults,
 } from '../core.js';
 
 function tmpDir(t) {
@@ -23,7 +24,7 @@ function writeJsonl(file, recs) {
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 
 test('version constants', () => {
-  assert.equal(PLUGIN_VERSION, '3.1.1');
+  assert.equal(PLUGIN_VERSION, '3.2.0');
   assert.equal(CKPT_SCHEMA_VERSION, 2);
 });
 
@@ -265,4 +266,153 @@ test('parseVerdict: defensive extraction', () => {
   assert.equal(parseVerdict('{"restricted": "yes"}'), null); // must be a real boolean
   assert.equal(parseVerdict(''), null);
   assert.equal(parseVerdict('{broken'), null);
+});
+
+// ---- v3.2 file-format adapters ------------------------------------------------
+
+test('detectFormat: extension map, sniffing, explicit override', (t) => {
+  const dir = tmpDir(t);
+  const w = (name, content) => { const p = path.join(dir, name); fs.writeFileSync(p, content, 'utf8'); return p; };
+  assert.equal(detectFormat(w('a.json', '{}')), 'json');
+  assert.equal(detectFormat(w('a.csv', 'x,y')), 'csv');
+  assert.equal(detectFormat(w('a.tsv', 'x\ty')), 'tsv');
+  assert.equal(detectFormat(w('a.srt', '1\n00:00:01,000 --> 00:00:02,000\nhi')), 'srt');
+  assert.equal(detectFormat(w('a.txt', 'hello')), 'text');
+  assert.equal(detectFormat(w('blob', '{"k":1}')), 'json');   // content-sniffed
+  assert.equal(detectFormat(w('blob2', 'a\tb\nc\td')), 'tsv'); // tab-sniffed
+  assert.equal(detectFormat(w('a.json', '{}'), 'csv'), 'csv'); // explicit wins
+  assert.throws(() => detectFormat('x.json', 'excel'));
+});
+
+test('parseDelimited / serializeDelimited: quotes, escapes, embedded commas', () => {
+  const rows = parseDelimited('a,"b,c"\n"d""e",f\n', ',');
+  assert.deepEqual(rows, [['a', 'b,c'], ['d"e', 'f']]);
+  assert.deepEqual(parseDelimited(serializeDelimited(rows, ','), ','), rows);
+  assert.equal(serializeDelimited([['x', 'y']], ','), 'x,y');
+  assert.equal(serializeDelimited([['x', 'y,z']], ','), 'x,"y,z"');
+});
+
+test('parseColumns: numeric + header tokens', () => {
+  assert.deepEqual(parseColumns(null), { source: 0, target: 1, header: false });
+  assert.deepEqual(parseColumns('2,5,header'), { source: 2, target: 5, header: true });
+});
+
+test('readUnits json self: flat MTool-style, nested, echo, preserved, meta/array skipped', (t) => {
+  const dir = tmpDir(t);
+  const f = path.join(dir, 'a.json');
+  fs.writeFileSync(f, JSON.stringify({
+    '原文 sentence': '',        // flat style -> unit, src = key
+    'echo key': 'echo key',     // echo -> unit
+    already: '既有译文',          // preserved -> no unit
+    MTool_Meta_v: 'x',          // meta skipped wholesale
+    nest: { deep: '', num: 5, arr: ['skip-me'] },
+  }), 'utf8');
+  const r = readUnits(f, {});
+  assert.equal(r.format, 'json');
+  assert.equal(r.mode, 'self');
+  const srcs = r.units.map(u => u.src);
+  assert.ok(srcs.includes('原文 sentence'));
+  assert.ok(srcs.includes('echo key'));
+  assert.ok(srcs.includes('deep'));            // nested '' leaf, src = key (documented caveat)
+  assert.ok(!srcs.includes('既有译文'));
+  assert.ok(!srcs.includes('x'));               // meta skipped
+  assert.ok(!srcs.includes('skip-me'));         // array leaf skipped
+  assert.deepEqual(r.units.find(u => u.src === 'deep').ptr, ['nest', 'deep']);
+});
+
+test('readUnits json paired: source leaves vs target gaps', (t) => {
+  const dir = tmpDir(t);
+  const s = path.join(dir, 's.json'), g = path.join(dir, 'g.json');
+  fs.writeFileSync(s, JSON.stringify({ ui: { title: 'Hello', body: 'World' }, list: ['One'] }), 'utf8');
+  fs.writeFileSync(g, JSON.stringify({ ui: { title: '', body: '既有' }, extra: 'keep' }), 'utf8');
+  const r = readUnits(g, { sourceFile: s });
+  assert.equal(r.mode, 'paired');
+  assert.equal(r.total, 3); // three source leaves examined
+  const bySrc = Object.fromEntries(r.units.map(u => [u.src, u.ptr]));
+  assert.deepEqual(bySrc['Hello'], ['ui', 'title']);
+  assert.deepEqual(bySrc['One'], ['list', 0]); // array index segments are numeric by nature
+  assert.ok(!('World' in bySrc)); // existing translation -> kept, not a unit
+});
+
+test('applyUnits json: paired fills & creates missing, preserves existing; self nested', (t) => {
+  const dir = tmpDir(t);
+  const s = path.join(dir, 's.json'), g = path.join(dir, 'g.json'), out = path.join(dir, 'out.json');
+  fs.writeFileSync(s, JSON.stringify({ ui: { title: 'Hello', body: 'World' }, list: ['One'] }), 'utf8');
+  fs.writeFileSync(g, JSON.stringify({ ui: { title: '', body: '既有' }, extra: 'keep' }), 'utf8');
+  const res = applyUnits(g, out, { Hello: '你好', World: '世界', One: '一' }, { sourceFile: s });
+  const fin = readJson(out);
+  assert.equal(fin.ui.title, '你好');
+  assert.equal(fin.ui.body, '既有');      // preserved
+  assert.deepEqual(fin.list, ['一']);     // missing key/array created
+  assert.equal(fin.extra, 'keep');
+  assert.equal(res.filled, 2);
+  assert.equal(res.kept, 1);
+  const f2 = path.join(dir, 'self.json');
+  const out2 = path.join(dir, 'out2.json');
+  fs.writeFileSync(f2, JSON.stringify({ '原文': '', keep: '既有', nest: { d: '' } }), 'utf8');
+  const res2 = applyUnits(f2, out2, { '原文': '译', d: 'd-译' }, {});
+  const fin2 = readJson(out2);
+  assert.equal(fin2['原文'], '译');
+  assert.equal(fin2.keep, '既有');
+  assert.equal(fin2.nest.d, 'd-译');
+  assert.equal(res2.filled, 2);
+});
+
+test('applyUnits csv: header kept, quoting re-applied, kept vs missing counted', (t) => {
+  const dir = tmpDir(t);
+  const f = path.join(dir, 'a.csv');
+  fs.writeFileSync(f, 'key,value\n"Hello, world",\nSecond,Second译文\n', 'utf8');
+  const cols = parseColumns('0,1,header');
+  const r = readUnits(f, { format: 'csv', columns: cols });
+  assert.equal(r.units.length, 1);          // filled row kept out; header skipped
+  assert.equal(r.units[0].src, 'Hello, world');
+  const out = path.join(dir, 'out.csv');
+  const res = applyUnits(f, out, { 'Hello, world': '你好, 世界' }, { format: 'csv', columns: cols });
+  const text = fs.readFileSync(out, 'utf8');
+  assert.ok(text.startsWith('key,value\n'));        // header preserved
+  assert.ok(text.includes('"你好, 世界"'));          // ASCII-comma fill re-quoted (delimiter inside)
+  assert.equal(res.filled, 1);
+  assert.equal(res.kept, 1);                        // Second row: existing translation kept
+  const rAll = readUnits(f, { format: 'csv', columns: cols, all: true });
+  assert.equal(rAll.units.length, 2);               // all-flag makes filled rows candidates too
+});
+
+test('applyUnits srt: cue text units, timestamps and structure preserved', (t) => {
+  const dir = tmpDir(t);
+  const f = path.join(dir, 'a.srt');
+  fs.writeFileSync(f, '1\n00:00:01,000 --> 00:00:02,000\nHello there\n\n2\n00:00:03,000 --> 00:00:04,000\n第一行\n第二行\n', 'utf8');
+  const r = readUnits(f, {});
+  assert.equal(r.format, 'srt');
+  assert.equal(r.units.length, 2);
+  assert.equal(r.units[1].src, '第一行\n第二行'); // multiline cue joined
+  const out = path.join(dir, 'out.srt');
+  const res = applyUnits(f, out, { 'Hello there': '你好', '第一行\n第二行': '首行\n次行' }, {});
+  const text = fs.readFileSync(out, 'utf8');
+  assert.ok(text.includes('00:00:01,000 --> 00:00:02,000'));
+  assert.ok(text.includes('你好'));
+  assert.ok(text.includes('首行\n次行'));
+  assert.equal(res.filled, 2);
+});
+
+test('applyUnits text: non-blank lines replaced, CRLF/blank/trailing preserved', (t) => {
+  const dir = tmpDir(t);
+  const f = path.join(dir, 'a.txt');
+  fs.writeFileSync(f, 'first line\r\n\r\nsecond line\r\n', 'utf8');
+  const r = readUnits(f, {});
+  assert.equal(r.units.length, 2); // blank line skipped
+  const out = path.join(dir, 'out.txt');
+  const res = applyUnits(f, out, { 'first line': '第一行', 'second line': '第二行' }, {});
+  assert.equal(fs.readFileSync(out, 'utf8'), '第一行\r\n\r\n第二行\r\n');
+  assert.equal(res.filled, 2);
+});
+
+test('okResults: only ok records with dst (degraded included)', (t) => {
+  const dir = tmpDir(t);
+  const f = path.join(dir, 'ck.jsonl');
+  writeJsonl(f, [
+    { src: 'a', dst: '甲', ok: true },
+    { src: 'b', dst: '', ok: false, probs: ['api-empty'] },
+    { src: 'c', dst: '丙', ok: true, degraded: true },
+  ]);
+  assert.deepEqual(okResults(f), { a: '甲', c: '丙' });
 });

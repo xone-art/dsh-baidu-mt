@@ -1,4 +1,4 @@
-// dsh-baidu-mt client v3: settings panel for 补译小灶 · 百度机译通道.
+// dsh-baidu-mt client v3: settings panel for 百度机译通道.
 // Talks to the host exclusively through SAME-ORIGIN DSH web-server routes
 // (/__local/dsh-baidu-mt/*) — the old standalone 127.0.0.1:47613 server was
 // blocked by browsers as cross-origin and had no authentication; both problems
@@ -17,7 +17,7 @@ window.__ModuleLoader__.load({
 
     const DICTS = {
       en: {
-        sectionLabel: 'Baidu MT supplement lane',
+        sectionLabel: 'Baidu Translate channel',
         credentialGroup: 'Credential',
         appidLabel: 'APP ID',
         secretLabel: 'Secret key',
@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
         auditTypes: { grant: 'granted', decline: 'declined', error: 'error' },
       },
       zh: {
-        sectionLabel: '补译小灶 · 百度机译',
+        sectionLabel: '百度机译通道',
         credentialGroup: '凭证',
         appidLabel: 'APP ID',
         secretLabel: '密钥',

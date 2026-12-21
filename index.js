@@ -1,4 +1,4 @@
-// dsh-baidu-mt v3.0.0 — 补译小灶 · 百度机译通道 (host layer)
+// dsh-baidu-mt — 百度机译通道 (host layer)
 // BOUNDARY CONTRACT: translation GENERATION happens on the USER'S OWN external
 // Baidu Translate service (user-supplied credential). The plugin only prepares
 // inputs, transports requests, validates structure, cleans MT artifacts and
@@ -57,16 +57,44 @@ function safeRaw(a) {
 
 function ckptFor(file) { return file + '.baidu_ckpt.jsonl'; }
 
-function readSrcs(file) {
-  const data = JSON.parse(fs.readFileSync(file, 'utf8'));
-  const srcs = [];
-  for (const [k, v] of Object.entries(data)) {
-    if (k.startsWith('MTool_Meta')) continue;
-    const sv = (v === undefined || v === null) ? v : String(v);
-    if (core.isUntranslated(sv, k)) srcs.push(k);
-  }
-  return { srcs, total: Object.keys(data).length };
+// ---- work-pool plumbing (format-aware, v3.2) ----------------------------------
+function formatOpts(args) {
+  return {
+    format: args && args.format,
+    sourceFile: args && args.sourceFile,
+    columns: core.parseColumns(args && args.columns),
+    all: core.asBool(args && args.all),
+  };
 }
+function readWork(file, args) {
+  const work = core.readUnits(file, formatOpts(args));
+  return Object.assign({ srcs: [...new Set(work.units.map(u => u.src))] }, work);
+}
+// Checkpoint -> raw usable results + degraded-src set.
+function ckptResultSets(ckptPath) {
+  const { best } = core.loadCkpt(ckptPath);
+  const results = {};
+  const degradedSrcs = new Set();
+  for (const [src, r] of Object.entries(best)) {
+    if (r.ok && r.dst) { results[src] = r.dst; if (r.degraded) degradedSrcs.add(src); }
+  }
+  return { results, degradedSrcs };
+}
+// Clean + re-validate; cleans that break structure are reverted, never shipped.
+function sanitizeResults(raw) {
+  const results = {};
+  const reverted = [];
+  const hist = {};
+  for (const [src, dst] of Object.entries(raw)) {
+    const { text, stats } = core.clean(src, dst);
+    for (const s of stats) hist[s] = (hist[s] || 0) + 1;
+    const probs = core.validate(src, text);
+    if (probs.length) { reverted.push({ src, probs }); continue; }
+    results[src] = text;
+  }
+  return { results, reverted, hist };
+}
+
 
 export function apply(ctx, config = {}) {
   void config; // tunables arrive per call (workers/qps/limit); defaults live in core.js
@@ -231,7 +259,7 @@ export function apply(ctx, config = {}) {
         const answer = await uq.ask({
           questions: [{
             id: 'baidu-mt-session-consent',
-            header: '补译小灶 · 百度机译',
+            header: '百度机译通道',
             question: '会话 ' + String(sid).slice(0, 8) + '… 请求动用百度翻译通道处理受限内容（' + taskLabel + '）。\n\n'
               + (precheckInfo ? '独立预检判定：确属受限 ✓（抽样 ' + precheckInfo.covered + '/' + precheckInfo.total + ' 条；理由：' + ((precheckInfo.verdict && precheckInfo.verdict.reason) || '—') + '）\n' : '')
               + '允许：本会话后续调用不再询问（宿主重启后会再问一次）。\n'
@@ -365,7 +393,7 @@ export function apply(ctx, config = {}) {
   async function admitCall(args, srcs) {
     const p = await resolvePolicy();
     if (!p.appid || !p.secret) {
-      return { ok: false, blocked: 'no-credential', message: '尚未配置百度凭证：请在 设置 → 补译小灶 · 百度机译 填入 appid 与密钥。', policy: maskedView(p) };
+      return { ok: false, blocked: 'no-credential', message: '尚未配置百度凭证：请在 设置 → 百度机译通道 填入 appid 与密钥。', policy: maskedView(p) };
     }
     const restricted = core.asBool(args && args.restricted); // 'False'-string can never pass
     const fileLabel = path.basename(String((args && (args.file || args.workFile)) || 'batch'));
@@ -382,7 +410,7 @@ export function apply(ctx, config = {}) {
     if (p.mode !== 'all') {
       return {
         ok: false, blocked: 'mode-fallback',
-        message: '当前 mode=fallback：百度通道仅服务「AI 无法亲自翻译的受限内容」，普通文本请由助手直接翻译。确需全通道开放时，请由你在 设置 → 补译小灶 · 百度机译 切换为「全部翻译都允许走百度」——该切换是用户行为，任何工具都无法代劳。',
+        message: '当前 mode=fallback：百度通道仅服务「AI 无法亲自翻译的受限内容」，普通文本请由助手直接翻译。确需全通道开放时，请由你在 设置 → 百度机译通道 切换为「全部翻译都允许走百度」——该切换是用户行为，任何工具都无法代劳。',
         policy: maskedView(p),
       };
     }
@@ -501,7 +529,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: textRender },
     async execute() {
       const p = await resolvePolicy();
-      if (!p.appid || !p.secret) return JSON.stringify({ ok: false, message: 'no credential resolved; fill it in Settings → 补译小灶 · 百度机译', policy: maskedView(p) });
+      if (!p.appid || !p.secret) return JSON.stringify({ ok: false, message: 'no credential resolved; fill it in Settings → 百度机译通道', policy: maskedView(p) });
       const r = await core.probe({ appid: p.appid, secret: p.secret });
       return JSON.stringify({ policy: maskedView(p), ...r });
     },
@@ -522,7 +550,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_run',
-    description: "Machine-translate the UNTRANSLATED entries (value empty or == key) of an MTool-style key->translation JSON through the user's Baidu Translate API. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped acceptances, and quota-exhaust stop. Routing mode is enforced at the gate: mode=fallback refuses non-restricted batches (the channel is reserved for content the assistant cannot author itself); mode=all admits them. Every restricted=true claim is first verified by an independent judge-model precheck of a bounded sample; a batch judged NON-restricted is refused outright without a card, and a missing or unusable review channel refuses fail-closed. For VERIFIED restricted batches the FIRST call per session (in EITHER mode) raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
+    description: "Machine-translate the untranslated positions of a structured text file through the user's own Baidu Translate API. Supported formats: JSON (self-contained MTool-style keys-as-source, or paired source/target via sourceFile), CSV/TSV, SRT cues, plain text lines, inferred from the extension or set explicitly. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped acceptances, and quota-exhaust stop. Routing mode is enforced at the gate: mode=fallback refuses non-restricted batches (the channel is reserved for content the assistant cannot author itself); mode=all admits them. Every restricted=true claim is first verified by an independent judge-model precheck of a bounded sample; a batch judged NON-restricted is refused outright without a card, and a missing or unusable review channel refuses fail-closed. For VERIFIED restricted batches the FIRST call per session (in EITHER mode) raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
     parameters: {
       file: { type: 'string', required: true },
       restricted: { type: 'boolean', description: 'True when the batch contains content the assistant must not author itself (adult/restricted). The claim is verified by a judge-model precheck; verified batches trigger the per-session native confirmation on first use. Strictly coerced — only true/"true" count; the string "False" never does.' },
@@ -530,20 +558,29 @@ export function apply(ctx, config = {}) {
       workers: { type: 'number' },
       qps: { type: 'number', description: 'Global QPS cap, clamped to <=10.' },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <file>.baidu_ckpt.jsonl.' },
+      format: { type: 'string', description: 'File format: auto (default, inferred), json, csv, tsv, srt, text.' },
+      sourceFile: { type: 'string', description: 'JSON paired mode: source-language file aligned by property path (the run file is the target).' },
+      columns: { type: 'string', description: 'CSV/TSV columns as "sourceIdx,targetIdx[,header]" (default "0,1").' },
+      all: { type: 'boolean', description: 'Include positions that already hold a translation (checkpoint still dedupes API cost).' },
+      from: { type: 'string', description: 'Baidu source language (default "auto").' },
+      to: { type: 'string', description: 'Baidu target language (default "zh").' }
     },
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
-      const { srcs, total } = readSrcs(args.file);
-      const admit = await admitCall(args, srcs);
+      let work;
+      try { work = readWork(args.file, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e) }); }
+      const admit = await admitCall(args, work.srcs);
       if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.file);
       const r = await core.runTranslate({
-        appid: admit.policy.appid, secret: admit.policy.secret, srcs,
+        appid: admit.policy.appid, secret: admit.policy.secret, srcs: work.srcs,
         workers: Number(args.workers) || 10, qpsCap: Number(args.qps) || 10,
         limit: Number(args.limit) || 0, ckptPath: ckpt,
+        from: args.from || 'auto', to: args.to || 'zh',
       });
       return JSON.stringify({
-        file: args.file, ckpt, totalKeys: total,
+        file: args.file, ckpt, format: work.format, pool: work.mode || null,
+        totalPositions: work.total, unitCount: work.units.length,
         policy: { mode: admit.policy.mode, storage: admit.policy.storage },
         session: admit.sessionId,
         ...(admit.precheck ? { precheck: { verdict: admit.precheck.verdict, covered: admit.precheck.covered, total: admit.precheck.total, cached: !!admit.precheck.cached } } : {}),
@@ -575,29 +612,41 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_merge',
-    description: 'Merge Baidu checkpoint translations into a base JSON with PRECISE-FIRST priority under one untranslated predicate (empty, null, or echoing the key — anything else is an existing real translation and is never overwritten). Applies mechanical MT-artifact cleanup (curly-quote restore, fullwidth-aware hallucinated-digit scrub outside ctrl tokens, backslash hygiene) and re-validates; invalid fills are reverted to a ledger. Writes the output atomically and does not touch the base.',
+    description: 'Apply checkpoint translations into a copy of the work file in ANY supported format (json/csv/tsv/srt/text), with mechanical MT-artifact cleanup (curly-quote restore, fullwidth-aware hallucinated-digit scrub outside ctrl tokens, backslash hygiene) and structural re-validation; cleans that break structure go to the revert ledger instead of shipping. PRECISE-FIRST: positions already holding a real translation are never overwritten; paired JSON mode creates missing target leaves. Atomic write; the base file is untouched.',
     parameters: {
       baseFile: { type: 'string', required: true },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <baseFile>.baidu_ckpt.jsonl.' },
       outFile: { type: 'string', required: true },
       revertLedger: { type: 'string', description: 'Defaults to <outFile>.reverts.json.' },
+      format: { type: 'string', description: 'File format: auto (default, inferred), json, csv, tsv, srt, text.' },
+      sourceFile: { type: 'string', description: 'JSON paired mode: source-language file aligned by property path (baseFile is the target).' },
+      columns: { type: 'string', description: 'CSV/TSV columns as "sourceIdx,targetIdx[,header]" (default "0,1").' },
+      all: { type: 'boolean', description: 'Overwrite positions that already hold a translation (normally never do).' }
     },
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
-      const r = core.runMerge({
-        basePath: args.baseFile,
-        ckptPath: args.ckptFile || ckptFor(args.baseFile),
-        outPath: args.outFile,
-        revertLedger: args.revertLedger || args.outFile + '.reverts.json',
-      });
-      return JSON.stringify(r);
+      const ckpt = args.ckptFile || ckptFor(args.baseFile);
+      const { results: raw, degradedSrcs } = ckptResultSets(ckpt);
+      const { results, reverted, hist } = sanitizeResults(raw);
+      let r;
+      try {
+        r = core.applyUnits(args.baseFile, args.outFile, results, formatOpts(args));
+      } catch (e) { return JSON.stringify({ ok: false, error: 'merge-failed: ' + String((e && e.message) || e) }); }
+      const ledger = args.revertLedger || args.outFile + '.reverts.json';
+      fs.writeFileSync(ledger, JSON.stringify(reverted, null, 1));
+      return JSON.stringify(Object.assign({}, r, {
+        revertedPostClean: reverted.length,
+        cleanupHist: hist,
+        degradedResults: [...degradedSrcs].filter((s) => results[s] !== undefined).length,
+        revertLedger: ledger,
+      }));
     },
     presentCall: (a) => ({ card: 'generic', title: 'Baidu MT merge (precise-first)', kind: 'edit', rawInput: safeRaw(a) }),
   }));
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_workflow',
-    description: 'ONE-CALL supervised supplement lane (the NTRly campaign SOP baked in): credential check -> mode gate for ordinary batches + precheck-verified per-session consent gate for restricted batches -> translate untranslated entries of <workFile> via Baidu (resumable) -> precise-first merge into <outFile> with MT-artifact cleanup + re-validation -> structural integrity scan -> structured report with ledger paths. Use per batch (limit/workers/qps); reruns resume from the checkpoint. restricted=true engages the judge-model precheck first, then the per-session native confirmation on first use in either mode. Future sessions: call this instead of re-deriving the merge routine.',
+    description: 'ONE-CALL supervised translation lane: credential check -> mode gate for ordinary batches + precheck-verified per-session consent gate for restricted batches -> translate the untranslated positions of <workFile> via Baidu (resumable; json/csv/tsv/srt/text) -> apply results into <outFile> with MT-artifact cleanup + structural re-validation (precise-first, atomic) -> integrity scan -> structured report with ledger paths. Use per batch (limit/workers/qps); reruns resume from the checkpoint. restricted=true engages the judge-model precheck first, then the per-session native confirmation on first use in either mode. Future sessions: call this instead of re-deriving the merge routine.',
     parameters: {
       workFile: { type: 'string', required: true, description: 'MTool-style key->translation JSON holding untranslated entries (source pool).' },
       baseFile: { type: 'string', description: 'Precise-translation base JSON to merge into (default: workFile).' },
@@ -605,38 +654,66 @@ export function apply(ctx, config = {}) {
       restricted: { type: 'boolean', description: 'Restricted batch: judge-model precheck first, then the per-session native confirmation on first use.' },
       limit: { type: 'number' }, workers: { type: 'number' }, qps: { type: 'number' },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <workFile>.baidu_ckpt.jsonl.' },
+      format: { type: 'string', description: 'File format: auto (default, inferred), json, csv, tsv, srt, text.' },
+      sourceFile: { type: 'string', description: 'JSON paired mode: source-language file aligned by property path (the run file is the target).' },
+      columns: { type: 'string', description: 'CSV/TSV columns as "sourceIdx,targetIdx[,header]" (default "0,1").' },
+      all: { type: 'boolean', description: 'Include positions that already hold a translation (checkpoint still dedupes API cost).' },
+      from: { type: 'string', description: 'Baidu source language (default "auto").' },
+      to: { type: 'string', description: 'Baidu target language (default "zh").' },
       autoMerge: { type: 'boolean', description: 'Default true: run merge+scan in the same call.' },
     },
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
-      const { srcs, total } = readSrcs(args.workFile);
-      const admit = await admitCall(args, srcs);
+      let work;
+      try { work = readWork(args.workFile, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e) }); }
+      const admit = await admitCall(args, work.srcs);
       if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.workFile);
       const runRes = await core.runTranslate({
-        appid: admit.policy.appid, secret: admit.policy.secret, srcs,
+        appid: admit.policy.appid, secret: admit.policy.secret, srcs: work.srcs,
         workers: Number(args.workers) || 10, qpsCap: Number(args.qps) || 10,
         limit: Number(args.limit) || 0, ckptPath: ckpt,
+        from: args.from || 'auto', to: args.to || 'zh',
       });
       const report = {
-        workFile: args.workFile, ckpt, totalKeys: total,
+        workFile: args.workFile, ckpt, format: work.format, pool: work.mode || null,
+        totalPositions: work.total, unitCount: work.units.length,
         policy: { mode: admit.policy.mode, storage: admit.policy.storage },
         session: admit.sessionId,
         ...(admit.precheck ? { precheck: { verdict: admit.precheck.verdict, covered: admit.precheck.covered, total: admit.precheck.total, cached: !!admit.precheck.cached } } : {}),
         run: runRes,
       };
       if (args.autoMerge !== false) {
-        const base = args.baseFile || args.workFile;
-        const mg = core.runMerge({
-          basePath: base, ckptPath: ckpt, outPath: args.outFile,
-          revertLedger: args.outFile + '.reverts.json',
-        });
-        const fin = JSON.parse(fs.readFileSync(args.outFile, 'utf8'));
-        let broken = 0;
+        const target = args.baseFile || args.workFile;
+        const { results: raw, degradedSrcs } = ckptResultSets(ckpt);
+        const { results, reverted, hist } = sanitizeResults(raw);
+        const mg = core.applyUnits(target, args.outFile, results, formatOpts(args));
+        const ledger = args.outFile + '.reverts.json';
+        fs.writeFileSync(ledger, JSON.stringify(reverted, null, 1));
         const BROKEN = /(\\[A-Za-z]\[\s*\])|(\\(?![A-Za-z.}$!{|]))/;
-        for (const v of Object.values(fin)) if (typeof v === 'string' && BROKEN.test(v)) broken++;
-        report.merge = mg;
-        report.integrity = { keys: Object.keys(fin).length, brokenTokenValues: broken };
+        const finText = fs.readFileSync(args.outFile, 'utf8');
+        let broken = 0;
+        if (mg.format === 'json') {
+          const fin = JSON.parse(finText);
+          let stringLeaves = 0;
+          const scan = (n) => {
+            if (Array.isArray(n)) { n.forEach(scan); return; }
+            if (n && typeof n === 'object') { Object.values(n).forEach(scan); return; }
+            if (typeof n === 'string') { stringLeaves++; if (BROKEN.test(n)) broken++; }
+          };
+          scan(fin);
+          report.integrity = { stringLeaves, brokenTokenValues: broken };
+        } else {
+          const lines = finText.split(/\r?\n/);
+          for (const line of lines) if (BROKEN.test(line)) broken++;
+          report.integrity = { lines: lines.length, brokenTokenValues: broken };
+        }
+        report.merge = Object.assign({}, mg, {
+          revertedPostClean: reverted.length,
+          cleanupHist: hist,
+          degradedResults: [...degradedSrcs].filter((s) => results[s] !== undefined).length,
+          revertLedger: ledger,
+        });
       }
       return JSON.stringify(report);
     },

@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Supplement kitchen (Baidu MT lane)",
-    "description": "Machine-translates MTool-style game text JSONs through the user's own Baidu Translate API; the assistant only prepares, validates, cleans and merges precise-first, never authoring restricted content itself. Restricted batches require the user's per-session confirmation on a native card: one answer covers that session, every outcome lands in a local audit ledger, and no agent tool can grant or fabricate consent. Credentials live in the DSH credentials store and are edited only from this settings page, which talks over same-origin routes; the legacy localhost bridge is gone. baidu_mt_workflow bakes the supplement-clean-merge SOP into one call.",
+    "title": "Baidu Translate channel",
+    "description": "Machine-translation lane for structured text files, served by the user's own Baidu Translate Open Platform account: JSON (self-contained keys-as-source or paired source/target files), CSV/TSV, SRT cues, and plain-text lines, detected by extension or explicit option. Built-ins: resumable checkpoint keyed by source text, concurrent workers under a global QPS cap, per-string structural validation with quarantine, mechanical MT-artifact cleanup with re-validation and a revert ledger, precise-first merge (existing translations are never overwritten), and atomic writes. The routing mode (all vs restricted-only) is user-controlled in Settings; restricted claims pass an independent judge-model precheck and, once confirmed, ask the user on a per-session native card; every outcome lands in a local audit ledger. Agent tools cannot change policy, grant consent, or touch credentials.",
     "detail": "docs/DETAIL.md"
   }
 }
