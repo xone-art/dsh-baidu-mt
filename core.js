@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const PLUGIN_VERSION = '3.2.0';
+export const PLUGIN_VERSION = '3.3.0';
 export const CKPT_SCHEMA_VERSION = 2;
 
 export const CTRL_RE = /(\\[A-Za-z](?:\[[^\]]*\])?)/g;
@@ -566,12 +566,16 @@ export async function runTranslate(opts) {
   let todo = srcs.filter(s => !goodSet.has(s));
   if (limit) todo = todo.slice(0, limit);
   fs.mkdirSync(path.dirname(ckptPath), { recursive: true });
-  const interval = 1000 / Math.max(0.1, Math.min(qpsCap, 10));
+  const wBound = Math.max(1, Math.min(Math.floor(Number(workers) || 10), 100));
+  const interval = 1000 / Math.max(0.1, Math.min(Math.max(0.1, Number(qpsCap) || wBound), 100));
   let nextSlot = 0;
   let stopped = false;
   let cooldownUntil = 0;
   let rateHits = 0;
   const cnt = { ok: 0, degraded: 0, quar: 0, netFail: 0, apiEmpty: 0 };
+  const t0 = Date.now();
+  let inflight = 0;
+  let peakInflight = 0;
   const sleep = (ms) => new Promise(r => setTimeout(r, Math.max(0, ms)));
   // Exactly one slot reservation per item; cooldown waiting consumes no slot.
   const acquireSlot = async () => {
@@ -588,6 +592,8 @@ export async function runTranslate(opts) {
   const worker = async (s) => {
     if (stopped) return;
     if (!(await acquireSlot())) return;
+    inflight++;
+    if (inflight > peakInflight) peakInflight = inflight;
     let out = '';
     let lastErr = null;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -611,6 +617,7 @@ export async function runTranslate(opts) {
         break;
       }
     }
+    inflight--;
     const { ok, probs, degraded } = classifyResult(s, out, lastErr);
     fs.appendFileSync(ckptPath, JSON.stringify({ v: CKPT_SCHEMA_VERSION, ts: Date.now(), src: s, dst: out, ok, probs, degraded }) + '\n');
     if (ok && !degraded) cnt.ok++;
@@ -622,7 +629,7 @@ export async function runTranslate(opts) {
     if (n % 50 === 0) console.log(`progress ${n}/${todo.length} ok=${cnt.ok} degraded=${cnt.degraded} quar=${cnt.quar} netFail=${cnt.netFail} empty=${cnt.apiEmpty}`);
   };
   const queue = todo.slice();
-  const runners = Array.from({ length: Math.max(1, Math.min(workers, queue.length || 1)) }, async () => {
+  const runners = Array.from({ length: Math.max(1, Math.min(wBound, queue.length || 1)) }, async () => {
     while (queue.length && !stopped) {
       const s = queue.shift();
       if (s === undefined) break;
@@ -630,7 +637,7 @@ export async function runTranslate(opts) {
     }
   });
   await Promise.all(runners);
-  return { chunk: todo.length, ...cnt, stats: statsOf(ckptPath) };
+  return { chunk: todo.length, ...cnt, elapsedMs: Date.now() - t0, peakInflight, stats: statsOf(ckptPath) };
 }
 
 // ---- precise-first merge ------------------------------------------------------------
@@ -678,6 +685,15 @@ export function asBool(value) {
     if (s === '' || s === 'false' || s === '0' || s === 'no') return false;
   }
   return false;
+}
+
+// ---- concurrency bounds (v3.3) ---------------------------------------------------
+// Settings-driven parallel channel count: integer 1..100; empty/null/garbage -> fallback.
+export function clampConcurrency(value, fallback = 10) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Math.floor(Number(value));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(n, 100));
 }
 
 // ---- precheck sampling (pure, bounded) -----------------------------------------

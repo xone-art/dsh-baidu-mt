@@ -1,8 +1,8 @@
 {
   "name": "dsh-baidu-mt",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "type": "module",
-  "description": "DeepSeek Harness plugin: machine-translation channel for structured text files (JSON incl. nested & paired source/target, CSV/TSV, SRT, plain text) served by the user's own Baidu Translate account — resumable checkpoints, structural validation with quarantine, MT-artifact cleanup, precise-first atomic merge, user-controlled routing mode, judge-model precheck plus per-session native confirmation for restricted batches, and a local audit ledger.",
+  "description": "DeepSeek Harness plugin: machine-translation channel for structured text files (JSON incl. nested & paired source/target, CSV/TSV, SRT, plain text) served by the user's own Baidu Translate account — resumable checkpoints, structural validation with quarantine, MT-artifact cleanup, precise-first atomic merge, user-controlled routing mode and parallel-channel count (1-100), judge-model precheck plus per-session native confirmation for restricted batches, and a local audit ledger.",
   "license": "MIT",
   "keywords": ["dsh", "dsh-plugin", "baidu", "translate", "localization", "json", "csv", "srt"],
   "exports": {

@@ -94,6 +94,10 @@ function sanitizeResults(raw) {
   }
   return { results, reverted, hist };
 }
+// Effective parallel channels: per-call override > Settings concurrency > 10; clamped 1..100.
+function effWorkers(policy, args) {
+  return Math.max(1, Math.min(Math.floor(Number(args && args.workers) || (policy && policy.concurrency) || 10), 100));
+}
 
 
 export function apply(ctx, config = {}) {
@@ -141,14 +145,14 @@ export function apply(ctx, config = {}) {
     const mode = rawMode === 'all' ? 'all' : 'fallback';
     const storage = rec ? 'credentials-record'
       : (legacy.appid ? 'legacy-file' : (process.env.BAIDU_MT_APPID ? 'env' : 'none'));
-    return { appid, secret, mode, storage };
+    return { appid, secret, mode, concurrency: core.clampConcurrency(rec && rec.concurrency), storage };
   }
   async function saveCredentialFields(fields) {
     const cur = await resolvePolicy();
     const appid = fields.appid || cur.appid;
     const secret = fields.secret || cur.secret;
     if (!appid || !secret) return { ok: false, message: 'appid and secret are both required' };
-    const payload = { appid, secret, mode: cur.mode };
+    const payload = { appid, secret, mode: cur.mode, concurrency: cur.concurrency };
     if (await writeRecordPayload(payload)) return { ok: true, storage: 'credentials-record' };
     writeLegacy(payload);
     return { ok: true, storage: 'legacy-file' };
@@ -156,10 +160,17 @@ export function apply(ctx, config = {}) {
   async function saveMode(mode) {
     if (mode !== 'all' && mode !== 'fallback') return { ok: false, message: 'mode must be all|fallback' };
     const cur = await resolvePolicy();
-    const payload = { appid: cur.appid, secret: cur.secret, mode };
+    const payload = { appid: cur.appid, secret: cur.secret, mode, concurrency: cur.concurrency };
     const wrote = await writeRecordPayload(payload);
     if (!wrote) writeLegacy({ mode });
     return { ok: true, mode, storage: wrote ? 'credentials-record' : 'legacy-file' };
+  }
+  async function saveConcurrency(n) {
+    const cur = await resolvePolicy();
+    const payload = { appid: cur.appid, secret: cur.secret, mode: cur.mode, concurrency: n };
+    const wrote = await writeRecordPayload(payload);
+    if (!wrote) writeLegacy({ concurrency: n });
+    return { ok: true, concurrency: n, storage: wrote ? 'credentials-record' : 'legacy-file' };
   }
   function maskedView(p) {
     return {
@@ -167,6 +178,7 @@ export function apply(ctx, config = {}) {
       appidMasked: p.appid ? p.appid.slice(0, 4) + '****' + p.appid.slice(-4) : null,
       secretSet: !!p.secret,
       mode: p.mode,
+      concurrency: p.concurrency,
       storage: p.storage,
       version: core.PLUGIN_VERSION,
     };
@@ -490,6 +502,23 @@ export function apply(ctx, config = {}) {
             json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
           },
         }));
+        disposers.push(ws.register({
+          kind: 'exact', path: '/__local/dsh-baidu-mt/concurrency', auth: 'anonymous',
+          handler: async (req, res) => {
+            if (req.method !== 'POST') { res.setHeader('Allow', 'POST'); json(res, 405, { ok: false, error: 'method-not-allowed' }); return; }
+            if (!admitted(req, res, 'concurrency')) return;
+            let body;
+            try { body = await readBody(req); } catch (e) { json(res, 400, { ok: false, error: String((e && e.message) || e) }); return; }
+            const raw = body.concurrency;
+            const n = Math.floor(Number(raw));
+            if (raw === undefined || raw === null || raw === '' || !Number.isFinite(n) || n < 1 || n > 100) {
+              json(res, 400, { ok: false, error: 'concurrency must be an integer 1-100' });
+              return;
+            }
+            await saveConcurrency(n);
+            json(res, 200, { ok: true, ...(maskedView(await resolvePolicy())) });
+          },
+        }));
       } catch (e) {
         console.log('[dsh-baidu-mt] route registration failed: ' + (e && e.message));
         stopped = true;
@@ -555,8 +584,8 @@ export function apply(ctx, config = {}) {
       file: { type: 'string', required: true },
       restricted: { type: 'boolean', description: 'True when the batch contains content the assistant must not author itself (adult/restricted). The claim is verified by a judge-model precheck; verified batches trigger the per-session native confirmation on first use. Strictly coerced — only true/"true" count; the string "False" never does.' },
       limit: { type: 'number', description: 'Translate at most this many strings this run (0 = all remaining).' },
-      workers: { type: 'number' },
-      qps: { type: 'number', description: 'Global QPS cap, clamped to <=10.' },
+      workers: { type: 'number', description: 'Parallel channels (1-100); defaults to the concurrency set in Settings.' },
+      qps: { type: 'number', description: 'Global QPS cap (1-100); defaults to the channel count (one start per second per channel).' },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <file>.baidu_ckpt.jsonl.' },
       format: { type: 'string', description: 'File format: auto (default, inferred), json, csv, tsv, srt, text.' },
       sourceFile: { type: 'string', description: 'JSON paired mode: source-language file aligned by property path (the run file is the target).' },
@@ -574,7 +603,7 @@ export function apply(ctx, config = {}) {
       const ckpt = args.ckptFile || ckptFor(args.file);
       const r = await core.runTranslate({
         appid: admit.policy.appid, secret: admit.policy.secret, srcs: work.srcs,
-        workers: Number(args.workers) || 10, qpsCap: Number(args.qps) || 10,
+        workers: effWorkers(admit.policy, args), qpsCap: Number(args.qps) || effWorkers(admit.policy, args),
         limit: Number(args.limit) || 0, ckptPath: ckpt,
         from: args.from || 'auto', to: args.to || 'zh',
       });
@@ -652,7 +681,9 @@ export function apply(ctx, config = {}) {
       baseFile: { type: 'string', description: 'Precise-translation base JSON to merge into (default: workFile).' },
       outFile: { type: 'string', required: true, description: 'Merged output path.' },
       restricted: { type: 'boolean', description: 'Restricted batch: judge-model precheck first, then the per-session native confirmation on first use.' },
-      limit: { type: 'number' }, workers: { type: 'number' }, qps: { type: 'number' },
+      limit: { type: 'number' },
+      workers: { type: 'number', description: 'Parallel channels (1-100); defaults to the concurrency set in Settings.' },
+      qps: { type: 'number', description: 'Global QPS cap (1-100); defaults to the channel count.' },
       ckptFile: { type: 'string', description: 'Explicit checkpoint path; defaults to <workFile>.baidu_ckpt.jsonl.' },
       format: { type: 'string', description: 'File format: auto (default, inferred), json, csv, tsv, srt, text.' },
       sourceFile: { type: 'string', description: 'JSON paired mode: source-language file aligned by property path (the run file is the target).' },
@@ -671,7 +702,7 @@ export function apply(ctx, config = {}) {
       const ckpt = args.ckptFile || ckptFor(args.workFile);
       const runRes = await core.runTranslate({
         appid: admit.policy.appid, secret: admit.policy.secret, srcs: work.srcs,
-        workers: Number(args.workers) || 10, qpsCap: Number(args.qps) || 10,
+        workers: effWorkers(admit.policy, args), qpsCap: Number(args.qps) || effWorkers(admit.policy, args),
         limit: Number(args.limit) || 0, ckptPath: ckpt,
         from: args.from || 'auto', to: args.to || 'zh',
       });

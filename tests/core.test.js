@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import {
   PLUGIN_VERSION, CKPT_SCHEMA_VERSION, sign, validate, isUntranslated, normalizeDigits,
   clean, classifyResult, loadCkpt, statsOf, compactCkpt, runMerge, decideGate,
-  asBool, buildReviewSample, parseVerdict,
+  asBool, buildReviewSample, parseVerdict, clampConcurrency,
   detectFormat, parseDelimited, serializeDelimited, parseColumns, readUnits, applyUnits, okResults,
 } from '../core.js';
 
@@ -24,8 +24,23 @@ function writeJsonl(file, recs) {
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 
 test('version constants', () => {
-  assert.equal(PLUGIN_VERSION, '3.2.0');
+  assert.equal(PLUGIN_VERSION, '3.3.0');
   assert.equal(CKPT_SCHEMA_VERSION, 2);
+});
+
+test('clampConcurrency: integer 1..100 with safe fallback', () => {
+  assert.equal(clampConcurrency(7), 7);
+  assert.equal(clampConcurrency('50'), 50);
+  assert.equal(clampConcurrency(3.7), 3);
+  assert.equal(clampConcurrency(0), 1);
+  assert.equal(clampConcurrency(-5), 1);
+  assert.equal(clampConcurrency(101), 100);
+  assert.equal(clampConcurrency(100), 100);
+  assert.equal(clampConcurrency('abc'), 10);
+  assert.equal(clampConcurrency(undefined), 10);
+  assert.equal(clampConcurrency(null), 10);
+  assert.equal(clampConcurrency(NaN), 10);
+  assert.equal(clampConcurrency('', 20), 20);
 });
 
 test('sign = md5(appid + q + salt + secret), utf8 — APPID prefix required', () => {

@@ -29,6 +29,11 @@ window.__ModuleLoader__.load({
         modeFallback: 'Only content the AI cannot author itself goes to Baidu (default)',
         modeAll: 'Every translation may go to Baidu (restricted content still asks per session)',
         saveMode: 'Save mode',
+        saveConcurrency: 'Save concurrency',
+        concGroup: 'Concurrency',
+        concLabel: 'Parallel channels',
+        concHint: 'Basic tier parallel limit is 1; premium tier is 10.',
+        concInvalid: 'Enter an integer between 1 and 100.',
         statusGroup: 'Status',
         refresh: 'Refresh',
         storage: 'Storage',
@@ -57,6 +62,11 @@ window.__ModuleLoader__.load({
         modeFallback: '仅 AI 翻译不了的内容走百度（默认）',
         modeAll: '全部翻译都允许走百度（受限内容仍会逐会话确认）',
         saveMode: '保存模式',
+        saveConcurrency: '保存并发',
+        concGroup: '并发',
+        concLabel: '并发通道数',
+        concHint: '基础版并行限制是1，高级版并行限制是10。',
+        concInvalid: '请输入 1-100 的整数。',
         statusGroup: '状态',
         refresh: '刷新',
         storage: '存放位置',
@@ -137,6 +147,16 @@ window.__ModuleLoader__.load({
         }
       };
 
+      const [conc, setConc] = React.useState('');
+      const saveConcurrency = async () => {
+        const n = Math.floor(Number(conc));
+        if (!conc.trim() || !Number.isFinite(n) || n < 1 || n > 100) { setMsg({ kind: 'err', text: t('concInvalid') }); return; }
+        setBusy(true);
+        const r = await callHost('concurrency', { method: 'POST', body: JSON.stringify({ concurrency: n }) });
+        setBusy(false);
+        if (r.ok && r.json && r.json.ok) { setPolicy(r.json); setConc(''); setMsg({ kind: 'ok', text: t('saved') }); }
+        else setMsg({ kind: 'err', text: t('saveFailed') + ' HTTP ' + r.status + (r.json && r.json.error ? ': ' + r.json.error : '') });
+      };
       const saveMode = async () => {
         setBusy(true);
         const r = await callHost('mode', { method: 'POST', body: JSON.stringify({ mode }) });
@@ -188,6 +208,15 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', style: s.btn, disabled: busy, onClick: () => refresh(false) }, t('refresh')),
           ),
         ),
+        // ---- concurrency group (user-set parallel channels) ----
+        h('div', { style: s.group },
+          h('div', { style: s.groupTitle }, t('concGroup')),
+          h(Field, { styles: s, label: t('concLabel'), control: h('input', { style: s.input, type: 'number', min: 1, max: 100, step: 1, placeholder: policy && policy.concurrency ? t('current') + ': ' + policy.concurrency : '1-100', value: conc, onChange: (e) => setConc(e.target.value) }) }),
+          h('div', { style: s.note }, t('concHint')),
+          h('div', { style: s.row },
+            h('button', { type: 'button', style: s.btn, disabled: busy, onClick: saveConcurrency }, t('saveConcurrency')),
+          ),
+        ),
         // ---- status ----
         h('div', { style: s.group },
           h('div', { style: s.groupTitle }, t('statusGroup')),
@@ -199,7 +228,7 @@ window.__ModuleLoader__.load({
             : h('div', { style: s.note }, '…'),
           policy
             ? h('div', { style: Object.assign({}, s.note, s.mono) },
-                t('storage') + ': ' + (policy.storage || '?') + ' · ' + t('version') + ': ' + (policy.version || '?'),
+                t('storage') + ': ' + (policy.storage || '?') + ' · ' + t('concLabel') + ': ' + (policy.concurrency != null ? policy.concurrency : '?') + ' · ' + t('version') + ': ' + (policy.version || '?'),
               )
             : null,
           h('div', { style: s.note },
