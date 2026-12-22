@@ -10,11 +10,18 @@
 - DeepSeek Harness **0.3.x**（`engines.dsh: ^0.3.0-rc.4`）；
 - 你自己的[百度翻译开放平台](https://api.fanyi.baidu.com/)账号：创建应用得到 APP ID 与密钥（标准版有免费额度）。
 
-安装方式（二选一）：
-- **npm 包**（[npmjs.com/package/dsh-baidu-mt](https://www.npmjs.com/package/dsh-baidu-mt)）：让 DSH 里的助手执行 `plugin_manager` 的 `install_bundle`，target 填 `dsh-baidu-mt`；
-- **源码**：克隆或下载本仓库，在 DSH **插件（Plugins）→ 添加插件（Add plugin）** 中选择 `dsh-baidu-mt` 目录。
+**① 获取插件**（地址或命令，复制即用）：
 
-安装后：
+| 途径 | 地址 / 命令 |
+| --- | --- |
+| npm 包页面 | <https://www.npmjs.com/package/dsh-baidu-mt> |
+| 克隆源码 | `git clone https://github.com/xone-art/dsh-baidu-mt.git` |
+
+**② 装进 DSH**（二选一）：
+- 在 DSH **插件（Plugins）→ 添加插件（Add plugin）** 中选择上一步得到的 `dsh-baidu-mt` 目录；
+- 或直接对你的 DSH 助手说一句「安装 dsh-baidu-mt 插件」，它会代为完成。
+
+**③ 填凭证**：
 1. 打开 **设置 → 百度机译通道**，填入你的 APP ID 与密钥（存入 DSH credentials 服务；任何工具参数都不经手密钥）。
 2. 用 `baidu_mt_probe` 发一条小请求验证凭证与配额。
 3. 在设置页选择路由模式：`fallback`（默认，通道专供助手无法亲自翻译的受限内容）或 `all`（放行普通批次）。mode 只能由你本人切换。
