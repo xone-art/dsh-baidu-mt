@@ -1,5 +1,7 @@
 # dsh-baidu-mt · 百度机译通道
 
+[![npm version](https://img.shields.io/npm/v/dsh-baidu-mt.svg)](https://www.npmjs.com/package/dsh-baidu-mt)
+
 基于**用户自有百度翻译开放平台账号**的结构化文本机器翻译通道插件。
 
 ## 安装
@@ -9,7 +11,7 @@
 - 你自己的[百度翻译开放平台](https://api.fanyi.baidu.com/)账号：创建应用得到 APP ID 与密钥（标准版有免费额度）。
 
 安装方式（二选一）：
-- **npm 包**：让 DSH 里的助手执行 `plugin_manager` 的 `install_bundle`，target 填 `dsh-baidu-mt`；
+- **npm 包**（[npmjs.com/package/dsh-baidu-mt](https://www.npmjs.com/package/dsh-baidu-mt)）：让 DSH 里的助手执行 `plugin_manager` 的 `install_bundle`，target 填 `dsh-baidu-mt`；
 - **源码**：克隆或下载本仓库，在 DSH **插件（Plugins）→ 添加插件（Add plugin）** 中选择 `dsh-baidu-mt` 目录。
 
 安装后：
