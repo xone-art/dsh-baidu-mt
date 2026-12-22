@@ -24,7 +24,7 @@ function writeJsonl(file, recs) {
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
 
 test('version constants', () => {
-  assert.equal(PLUGIN_VERSION, '3.3.0');
+  assert.equal(PLUGIN_VERSION, '3.3.1');
   assert.equal(CKPT_SCHEMA_VERSION, 2);
 });
 

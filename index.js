@@ -55,6 +55,15 @@ function safeRaw(a) {
   return o;
 }
 
+// Display-safe session tag: every session id starts with the uniform 'session-'
+// prefix, so slicing the head yielded "session-" for ALL entries (indistinguishable
+// in the audit tail and consent cards). Strip the prefix first, then take 8 chars.
+function shortSid(sid) {
+  const s = String(sid || '');
+  const body = s.startsWith('session-') ? s.slice(8) : s;
+  return (body.slice(0, 8) || s.slice(0, 8));
+}
+
 function ckptFor(file) { return file + '.baidu_ckpt.jsonl'; }
 
 // ---- work-pool plumbing (format-aware, v3.2) ----------------------------------
@@ -238,7 +247,7 @@ export function apply(ctx, config = {}) {
       return fs.readFileSync(fp, 'utf8').split('\n').filter(Boolean).slice(-n).map((l) => {
         try {
           const e = JSON.parse(l);
-          return { type: e.type, at: e.at, session: String(e.sessionId || '').slice(0, 8) };
+          return { type: e.type, at: e.at, session: shortSid(e.sessionId) };
         } catch { return null; }
       }).filter(Boolean);
     } catch { return []; }
@@ -255,16 +264,16 @@ export function apply(ctx, config = {}) {
     const agent = currentAgent();
     const sid = agent && agent.id;
     if (!sid) return { ok: false, blocked: 'no-session', message: '无法识别发起会话（没有 initiator 边界），受限内容调用被拒绝。' };
-    if (grants.has(sid)) return { ok: true, sessionId: sid };
+    if (grants.has(sid)) return { ok: true, sessionId: shortSid(sid) };
     if (pendingAsks.has(sid)) {
       const granted = await pendingAsks.get(sid);
       return granted
-        ? { ok: true, sessionId: sid }
-        : { ok: false, blocked: 'consent-declined', sessionId: sid, message: '本会话先前已拒绝过百度通道确认；如需再次考虑，请重新发起调用。' };
+        ? { ok: true, sessionId: shortSid(sid) }
+        : { ok: false, blocked: 'consent-declined', sessionId: shortSid(sid), message: '本会话先前已拒绝过百度通道确认；如需再次考虑，请重新发起调用。' };
     }
     const uq = ctx.get('userQuestions');
     if (!uq || typeof uq.ask !== 'function') {
-      return { ok: false, blocked: 'no-question-channel', sessionId: sid, message: '当前配置缺少 userQuestions 服务，无法向你发起确认；受限内容调用被拒绝。' };
+      return { ok: false, blocked: 'no-question-channel', sessionId: shortSid(sid), message: '当前配置缺少 userQuestions 服务，无法向你发起确认；受限内容调用被拒绝。' };
     }
     const promise = (async () => {
       try {
@@ -272,7 +281,7 @@ export function apply(ctx, config = {}) {
           questions: [{
             id: 'baidu-mt-session-consent',
             header: '百度机译通道',
-            question: '会话 ' + String(sid).slice(0, 8) + '… 请求动用百度翻译通道处理受限内容（' + taskLabel + '）。\n\n'
+            question: '会话 ' + shortSid(sid) + '… 请求动用百度翻译通道处理受限内容（' + taskLabel + '）。\n\n'
               + (precheckInfo ? '独立预检判定：确属受限 ✓（抽样 ' + precheckInfo.covered + '/' + precheckInfo.total + ' 条；理由：' + ((precheckInfo.verdict && precheckInfo.verdict.reason) || '—') + '）\n' : '')
               + '允许：本会话后续调用不再询问（宿主重启后会再问一次）。\n'
               + '拒绝：本次调用被阻止。\n'
@@ -305,10 +314,10 @@ export function apply(ctx, config = {}) {
     try {
       const granted = await promise;
       return granted
-        ? { ok: true, sessionId: sid }
-        : { ok: false, blocked: 'consent-declined', sessionId: sid, message: '你拒绝了本会话使用百度通道的许可，调用被阻止。' };
+        ? { ok: true, sessionId: shortSid(sid) }
+        : { ok: false, blocked: 'consent-declined', sessionId: shortSid(sid), message: '你拒绝了本会话使用百度通道的许可，调用被阻止。' };
     } catch (e) {
-      return { ok: false, blocked: (e && e.blockedCode) || 'consent-error', sessionId: sid, message: String((e && e.message) || e) };
+      return { ok: false, blocked: (e && e.blockedCode) || 'consent-error', sessionId: shortSid(sid), message: String((e && e.message) || e) };
     }
   }
 
@@ -354,12 +363,18 @@ export function apply(ctx, config = {}) {
     }
     return { text, finishReason };
   }
+  const notRestrictedMessage = (v) => '预审查判定：该批内容并非受限内容（' + ((v && v.reason) || '未给出理由') + '）。百度通道仅服务受限内容；普通文本请由助手直接翻译。';
   // Returns {pass, blocked?, message?, precheck?}. NEVER passes on doubt.
   async function precheckRestricted(srcs, fileLabel, sessionId) {
     const fingerprint = crypto.createHash('sha256').update(srcs.join('\u0001')).digest('hex').slice(0, 32);
     const cacheKey = fileLabel + '#' + fingerprint;
     const cached = verdictCache.get(cacheKey);
-    if (cached) return { pass: !!cached.verdict.restricted, precheck: Object.assign({ cached: true }, cached) };
+    if (cached) {
+      if (cached.verdict.restricted) return { pass: true, precheck: Object.assign({ cached: true }, cached) };
+      // Rebuild the FULL refusal on a cache hit: a bare {pass:false} once made the
+      // tool answer with an explanation-less {ok:false} (B1, reproduced live).
+      return { pass: false, blocked: 'precheck-not-restricted', message: notRestrictedMessage(cached.verdict), precheck: Object.assign({ cached: true }, cached) };
+    }
     const llm = ctx.get('llm');
     if (!llm || typeof llm.stream !== 'function') {
       return { pass: false, blocked: 'no-review-channel', message: '缺少 llm 服务，无法对受限声明做独立预审查；按最小信任原则拒绝本次调用。' };
@@ -394,7 +409,7 @@ export function apply(ctx, config = {}) {
     if (!verdict.restricted) {
       return {
         pass: false, blocked: 'precheck-not-restricted', precheck: record,
-        message: '预审查判定：该批内容并非受限内容（' + (verdict.reason || '未给出理由') + '）。百度通道仅服务受限内容；普通文本请由助手直接翻译。',
+        message: notRestrictedMessage(verdict),
       };
     }
     return { pass: true, precheck: record };
@@ -412,12 +427,12 @@ export function apply(ctx, config = {}) {
     const sidObj = currentAgent();
     const sid = sidObj && sidObj.id ? String(sidObj.id) : null;
     if (restricted) {
-      if (!srcs || !srcs.length) return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null }; // nothing to process
+      if (!srcs || !srcs.length) return { ok: true, policy: p, sessionId: sid ? shortSid(sid) : null }; // nothing to process
       const pc = await precheckRestricted(srcs, fileLabel, sid);
       if (!pc.pass) return { ok: false, blocked: pc.blocked, message: pc.message, precheck: pc.precheck || null, policy: maskedView(p) };
       const consent = await ensureSessionConsent(fileLabel, pc.precheck);
       if (!consent.ok) return consent;
-      return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null, precheck: pc.precheck };
+      return { ok: true, policy: p, sessionId: sid ? shortSid(sid) : null, precheck: pc.precheck };
     }
     if (p.mode !== 'all') {
       return {
@@ -426,7 +441,7 @@ export function apply(ctx, config = {}) {
         policy: maskedView(p),
       };
     }
-    return { ok: true, policy: p, sessionId: sid ? sid.slice(0, 8) : null };
+    return { ok: true, policy: p, sessionId: sid ? shortSid(sid) : null };
   }
 
   // ---------- settings routes on the DSH web server (same-origin) ------------
@@ -579,7 +594,7 @@ export function apply(ctx, config = {}) {
 
   ctx.effect(() => ctx.tools.register({
     name: 'baidu_mt_run',
-    description: "Machine-translate the untranslated positions of a structured text file through the user's own Baidu Translate API. Supported formats: JSON (self-contained MTool-style keys-as-source, or paired source/target via sourceFile), CSV/TSV, SRT cues, plain text lines, inferred from the extension or set explicitly. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped acceptances, and quota-exhaust stop. Routing mode is enforced at the gate: mode=fallback refuses non-restricted batches (the channel is reserved for content the assistant cannot author itself); mode=all admits them. Every restricted=true claim is first verified by an independent judge-model precheck of a bounded sample; a batch judged NON-restricted is refused outright without a card, and a missing or unusable review channel refuses fail-closed. For VERIFIED restricted batches the FIRST call per session (in EITHER mode) raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
+    description: "Machine-translate the untranslated positions of a structured text file through the user's own Baidu Translate API. Supported formats: JSON (self-contained MTool-style keys-as-source, or paired source/target via sourceFile), CSV/TSV, SRT cues, plain text lines, inferred from the extension or set explicitly. Concurrent workers under a global QPS cap (<=10), resumable checkpoint (<file>.baidu_ckpt.jsonl or an explicit ckptFile), per-string structural validation with quarantine, a separate degraded bucket for ctrl-dropped results (re-validated strictly at merge and reverted there, never shipped), and quota-exhaust stop. Routing mode is enforced at the gate: mode=fallback refuses non-restricted batches (the channel is reserved for content the assistant cannot author itself); mode=all admits them. Every restricted=true claim is first verified by an independent judge-model precheck of a bounded sample; a batch judged NON-restricted is refused outright without a card, and a missing or unusable review channel refuses fail-closed. For VERIFIED restricted batches the FIRST call per session (in EITHER mode) raises a native confirmation card for the user, and only the user's answer grants session-scoped consent — the agent cannot answer or fabricate it. Generation is performed by Baidu's service, not by the assistant.",
     parameters: {
       file: { type: 'string', required: true },
       restricted: { type: 'boolean', description: 'True when the batch contains content the assistant must not author itself (adult/restricted). The claim is verified by a judge-model precheck; verified batches trigger the per-session native confirmation on first use. Strictly coerced — only true/"true" count; the string "False" never does.' },
@@ -597,7 +612,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
       let work;
-      try { work = readWork(args.file, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e) }); }
+      try { work = readWork(args.file, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e), cwd: process.cwd() }); }
       const admit = await admitCall(args, work.srcs);
       if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.file);
@@ -633,6 +648,9 @@ export function apply(ctx, config = {}) {
       if (args.compact) {
         const c = core.compactCkpt(ckpt);
         if (c.error) return JSON.stringify(c);
+        return JSON.stringify(Object.assign({
+          compacted: { beforeLines: c.beforeLines, afterLines: c.afterLines, removed: c.removed, unparseableSkipped: c.unparseableSkipped },
+        }, core.statsOf(ckpt)));
       }
       return JSON.stringify(core.statsOf(ckpt));
     },
@@ -696,7 +714,7 @@ export function apply(ctx, config = {}) {
     output: { schema: { type: 'string' }, render: textRender },
     async execute(args) {
       let work;
-      try { work = readWork(args.workFile, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e) }); }
+      try { work = readWork(args.workFile, args); } catch (e) { return JSON.stringify({ ok: false, error: 'work-file-read-failed: ' + String((e && e.message) || e), cwd: process.cwd() }); }
       const admit = await admitCall(args, work.srcs);
       if (!admit.ok) return JSON.stringify(admit);
       const ckpt = args.ckptFile || ckptFor(args.workFile);
@@ -716,35 +734,42 @@ export function apply(ctx, config = {}) {
       };
       if (args.autoMerge !== false) {
         const target = args.baseFile || args.workFile;
-        const { results: raw, degradedSrcs } = ckptResultSets(ckpt);
-        const { results, reverted, hist } = sanitizeResults(raw);
-        const mg = core.applyUnits(target, args.outFile, results, formatOpts(args));
-        const ledger = args.outFile + '.reverts.json';
-        fs.writeFileSync(ledger, JSON.stringify(reverted, null, 1));
-        const BROKEN = /(\\[A-Za-z]\[\s*\])|(\\(?![A-Za-z.}$!{|]))/;
-        const finText = fs.readFileSync(args.outFile, 'utf8');
-        let broken = 0;
-        if (mg.format === 'json') {
-          const fin = JSON.parse(finText);
-          let stringLeaves = 0;
-          const scan = (n) => {
-            if (Array.isArray(n)) { n.forEach(scan); return; }
-            if (n && typeof n === 'object') { Object.values(n).forEach(scan); return; }
-            if (typeof n === 'string') { stringLeaves++; if (BROKEN.test(n)) broken++; }
-          };
-          scan(fin);
-          report.integrity = { stringLeaves, brokenTokenValues: broken };
-        } else {
-          const lines = finText.split(/\r?\n/);
-          for (const line of lines) if (BROKEN.test(line)) broken++;
-          report.integrity = { lines: lines.length, brokenTokenValues: broken };
+        try {
+          const { results: raw, degradedSrcs } = ckptResultSets(ckpt);
+          const { results, reverted, hist } = sanitizeResults(raw);
+          const mg = core.applyUnits(target, args.outFile, results, formatOpts(args));
+          const ledger = args.outFile + '.reverts.json';
+          fs.writeFileSync(ledger, JSON.stringify(reverted, null, 1));
+          const BROKEN = /(\\[A-Za-z]\[\s*\])|(\\(?![A-Za-z.}$!{|]))/;
+          const finText = fs.readFileSync(args.outFile, 'utf8');
+          let broken = 0;
+          if (mg.format === 'json') {
+            const fin = JSON.parse(finText);
+            let stringLeaves = 0;
+            const scan = (n) => {
+              if (Array.isArray(n)) { n.forEach(scan); return; }
+              if (n && typeof n === 'object') { Object.values(n).forEach(scan); return; }
+              if (typeof n === 'string') { stringLeaves++; if (BROKEN.test(n)) broken++; }
+            };
+            scan(fin);
+            report.integrity = { stringLeaves, brokenTokenValues: broken };
+          } else {
+            const lines = finText.split(/\r?\n/);
+            for (const line of lines) if (BROKEN.test(line)) broken++;
+            report.integrity = { lines: lines.length, brokenTokenValues: broken };
+          }
+          report.merge = Object.assign({}, mg, {
+            revertedPostClean: reverted.length,
+            cleanupHist: hist,
+            degradedResults: [...degradedSrcs].filter((s) => results[s] !== undefined).length,
+            revertLedger: ledger,
+          });
+        } catch (e) {
+          // Symmetric with baidu_mt_merge: translation may already have run and
+          // cost quota — report a structured merge failure instead of rejecting
+          // the whole tool call with a raw exception (B7).
+          report.merge = { ok: false, error: 'merge-failed: ' + String((e && e.message) || e) };
         }
-        report.merge = Object.assign({}, mg, {
-          revertedPostClean: reverted.length,
-          cleanupHist: hist,
-          degradedResults: [...degradedSrcs].filter((s) => results[s] !== undefined).length,
-          revertLedger: ledger,
-        });
       }
       return JSON.stringify(report);
     },

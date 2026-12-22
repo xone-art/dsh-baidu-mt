@@ -1,0 +1,6 @@
+node_modules/
+*.log
+*.bak
+.DS_Store
+Thumbs.db
+*.baidu_ckpt.jsonl

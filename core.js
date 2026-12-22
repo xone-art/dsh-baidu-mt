@@ -1,11 +1,11 @@
-// dsh-baidu-mt core logic v3.0.0 (ESM, node >= 18). Pure functions + runner; no cordis deps.
+// dsh-baidu-mt core logic v3.3.1 (ESM, node >= 18). Pure functions + runner; no cordis deps.
 // Lessons distilled from production runs of the Baidu Translate API:
 //  * sign = md5(APPID + q + salt + SECRET)   (APPID prefix REQUIRED)
 //  * from='auto', to='zh'                    (explicit from='ja' rejected: 58001)
 //  * send RAW source text (private-use sentinel chars POISON Baidu)
 //  * post-validate ctrl multiset / newline count / %placeholders; quarantine mismatches
 //  * 54004 = quota exhausted -> stop chunk cleanly; 54003 = rate limit -> adaptive cooldown
-//  * global QPS slot scheduler + worker pool (cap 10)
+//  * global QPS slot scheduler + worker pool (cap 100, v3.3 default 10)
 //  * mechanical MT-artifact cleanup: curly-quote restore, hallucinated-digit scrub
 //    (fullwidth-aware, token interiors sacred), double/lone backslash hygiene;
 //    re-validate; revert ledger
@@ -30,7 +30,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const PLUGIN_VERSION = '3.3.0';
+export const PLUGIN_VERSION = '3.3.1';
 export const CKPT_SCHEMA_VERSION = 2;
 
 export const CTRL_RE = /(\\[A-Za-z](?:\[[^\]]*\])?)/g;
@@ -148,6 +148,8 @@ export function clean(src, dst) {
 // degraded      : translation kept although Baidu dropped EVERY ctrl code
 //                 (render-safe plain text, but visually regressed — counted and
 //                 reported separately, never mixed into clean ok)
+//                 NOTE: the merge stage still re-validates strictly, so any
+//                 ctrl-dropped result is reverted to the ledger and never shipped.
 // net-fail      : transport/retry exhaustion — retriable, not content-invalid
 // api-empty     : HTTP 200 with no trans_result (often content filtering)
 // quarantined   : structural mismatch (ctrl/nl/pct) — kept out of merges
@@ -195,7 +197,7 @@ export function loadCkpt(ckptPath) {
 
 export function statsOf(ckptPath) {
   const { best, found, lines, unparseable, malformed } = loadCkpt(ckptPath);
-  if (!found) return { error: 'checkpoint-not-found', path: ckptPath };
+  if (!found) return { error: 'checkpoint-not-found', path: ckptPath, cwd: process.cwd() };
   let ok = 0, degradedOk = 0, quarantined = 0, netFail = 0, apiEmpty = 0;
   const reasons = {};
   for (const r of Object.values(best)) {
@@ -486,10 +488,13 @@ export function applyUnits(filePath, outPath, results, opts = {}) {
         setByPtr(tgt, ptr, dst); filled++;
       }
     } else {
+      // Existing real translations are invisible to the unit set; count them
+      // from the read snapshot so the kept figure is honest (B5).
+      kept += Math.max(0, work.total - work.units.length);
       for (const u of work.units) {
         const cur = getByPtr(tgt, u.ptr);
         const key = String(u.ptr[u.ptr.length - 1]);
-        if (!(cur === null || cur === undefined || cur === '' || cur === key)) { kept++; continue; }
+        if (!(cur === null || cur === undefined || cur === '' || cur === key)) continue; // raced edit: preserve
         const dst = results[u.src];
         if (dst === undefined) { missing++; continue; }
         setByPtr(tgt, u.ptr, dst); filled++;
@@ -606,7 +611,7 @@ export async function runTranslate(opts) {
         lastErr = e;
         const msg = String(e.message || e);
         console.log(`ERR[${s.slice(0, 16)}] ${msg.slice(0, 70)}`);
-        if (/54004/.test(msg)) { stopped = true; console.log('QUOTA EXHAUSTED (54004) - stopping'); return; }
+        if (/54004/.test(msg)) { stopped = true; console.log('QUOTA EXHAUSTED (54004) - stopping'); inflight--; return; }
         if (/54003|timed out|ECONN|socket/i.test(msg)) {
           rateHits++;
           const backoff = Math.min(30000, 2000 * Math.pow(2, rateHits - 1));
@@ -663,9 +668,10 @@ export function runMerge(opts) {
   return { fills, keptExisting: kept, degradedFills, revertedPostClean: reverted.length, cleanupHist: hist, outPath };
 }
 
-// ---- per-session consent gate (pure decision; the ask flow lives in index.js) ------
+// ---- per-session consent gate (pure REFERENCE decision; exported for tests — the
+// ---- live ask flow AND the mode hard gate live in index.js / admitCall) ----------
 // restricted content ALWAYS needs a grant for the calling session; mode no
-// longer exempts it. Ordinary content is allowed (routing policy is guidance).
+// longer exempts it. Ordinary batches are governed there by the mode hard gate.
 export function decideGate({ taskKind = 'any', hasGrant = false } = {}) {
   if (taskKind === 'restricted' && !hasGrant) return { action: 'ask' };
   return { action: 'allow' };
